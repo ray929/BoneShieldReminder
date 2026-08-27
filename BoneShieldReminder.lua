@@ -25,7 +25,6 @@ local OSSUARY      = 219786   -- 埋骨之所（常规 ID）
 local OSSUARY_ALT  = 219788   -- 埋骨之所（12.1 部分环境下实际出现的 ID）
 local WARN_AFTER   = 25       -- 骨盾存在 25 秒时提醒（覆盖最后 5 秒）
 local TEXT_DURATION = 3       -- 提醒文字显示时长
-local CDM_SCAN_INTERVAL = 1   -- CDM 帧扫描间隔（秒）
 
 -- 会产生/刷新骨盾的技能
 local REFRESH_IDS = {
@@ -258,6 +257,7 @@ local state = {
     timerEnd = 0,      -- 25 秒倒计时结束时间
     alerted = false,   -- 当前窗口是否已经触发过提醒
     showingSetup = false,  -- 当前显示的是配置提示还是提醒
+    hideAt = nil,      -- 提醒文字自动隐藏时间（由驱动循环检查）
 }
 
 ---------------------------------------------------------------- 提醒界面
@@ -291,6 +291,7 @@ end
 
 local function HideText()
     state.showingSetup = false
+    state.hideAt = nil
     alertFrame:Hide()
     alertFrame:SetScript('OnUpdate', nil)
 end
@@ -298,26 +299,26 @@ end
 local function ShowText()
     if not DB.text then return end
     state.showingSetup = false
+    state.hideAt = GetTime() + TEXT_DURATION
     PositionAlert()
     alertText:SetText(L.alertText)
     alertText:SetTextColor(1, 0.15, 0.15)
+    alertText:SetAlpha(1)
     alertFrame:SetScript('OnUpdate', alertOnUpdate)
     alertFrame:Show()
-    C_Timer.After(TEXT_DURATION, function()
-        if alertFrame:IsShown() then HideText() end
-    end)
 end
 
--- 配置缺失提示（常驻，黄色，不闪烁）
+-- 配置缺失提示（常驻，黄色，不闪烁；由驱动循环在非战斗时维持）
 local function ShowSetupText()
     if not DB.text then return end
     if state.showingSetup then return end   -- 已在显示，避免重复设置
     state.showingSetup = true
+    state.hideAt = nil
     PositionAlert()
     alertText:SetText(L.setupText)
     alertText:SetTextColor(1, 0.82, 0)
-    alertFrame:SetScript('OnUpdate', nil)
     alertText:SetAlpha(1)
+    alertFrame:SetScript('OnUpdate', nil)
     alertFrame:Show()
 end
 
@@ -346,10 +347,10 @@ end
 local function UpdateCdmState()
     if not IsBlood() then HideText() return end
 
-    -- CDM 缺少骨盾/埋骨之所任一条目（帧为空=未配置）：常驻配置提示
+    -- CDM 缺少骨盾/埋骨之所任一条目（帧为空=未配置）：
+    -- 战斗中静默（不打扰），非战斗中由驱动循环显示配置提示
     if #bsFrames == 0 or #ossFrames == 0 then
         ClearWindow()   -- ClearWindow 内部会 HideText（撤旧提示）
-        ShowSetupText()
         return
     end
 
@@ -376,10 +377,50 @@ local function UpdateCdmState()
     end
 end
 
-function Tick()
-    if not DB or not DB.enabled or not IsBlood() then return end
-    if state.bsUp and state.timerEnd > 0 and GetTime() >= state.timerEnd then
+---------------------------------------------------------------- 驱动循环（OnUpdate，血 DK 时启用）
+-- 不依赖 C_Timer：血 DK 注册 OnUpdate（0.5 秒节流），非血 DK 注销。
+-- 每次节流周期：检查倒计时 / 提醒文字超时 / 扫描 CDM / 更新状态 / 非战斗时补配置提示。
+local driver = CreateFrame('Frame')
+driver:Hide()
+local lastPulse = 0
+
+driver:SetScript('OnUpdate', function()
+    if not DB or not DB.enabled then return end
+    local now = GetTime()
+    if now - lastPulse < 0.5 then return end
+    lastPulse = now
+
+    if not IsBlood() then return end
+
+    -- 1. 25 秒倒计时到点：触发提醒
+    if state.bsUp and state.timerEnd > 0 and now >= state.timerEnd then
         TriggerAlert()
+    end
+
+    -- 2. 提醒文字超时自动隐藏（3 秒）
+    if alertFrame:IsShown() and not state.showingSetup
+        and state.hideAt and now >= state.hideAt then
+        HideText()
+    end
+
+    -- 3. 扫描 CDM 帧 + 更新骨盾/埋骨之所状态
+    ScanCdmFrames()
+    UpdateCdmState()
+
+    -- 4. 非战斗中：CDM 未配置则常驻提示；战斗中静默
+    if not InCombatLockdown() then
+        if #bsFrames == 0 or #ossFrames == 0 then
+            ShowSetupText()
+        end
+    end
+end)
+
+-- 血 DK 时启动驱动，非血 DK / 禁用时停止
+local function StartDriver()
+    if DB and DB.enabled and IsBlood() then
+        driver:Show()
+    else
+        driver:Hide()
     end
 end
 
@@ -414,6 +455,7 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
     if not DB then return end
 
     if event == 'PLAYER_ENTERING_WORLD' then
+        StartDriver()
         ScanCdmFrames()
         UpdateCdmState()
         return
@@ -421,7 +463,8 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
 
     if event == 'PLAYER_SPECIALIZATION_CHANGED' then
         if arg1 and arg1 ~= 'player' then return end
-        if not IsBlood() then ClearWindow() HideText() return end
+        if not IsBlood() then ClearWindow() HideText() end
+        StartDriver()
         ScanCdmFrames()
         UpdateCdmState()
         return
@@ -436,20 +479,6 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
         end
         return
     end
-end)
-
----------------------------------------------------------------- 周期任务
--- CDM 帧扫描 + 状态更新（轻量：帧数通常个位数）
-C_Timer.NewTicker(CDM_SCAN_INTERVAL, function()
-    if not DB or not DB.enabled then return end
-    if not IsBlood() then return end
-    ScanCdmFrames()
-    UpdateCdmState()
-end)
-
--- 25 秒倒计时检查
-C_Timer.NewTicker(0.5, function()
-    if DB and DB.enabled then Tick() end
 end)
 
 ---------------------------------------------------------------- 命令
@@ -589,9 +618,9 @@ function SlashCmdList.BONESHIELDREMINDER(msg)
         ApplyLang()
         print(L.tag, L.langName .. ': ' .. LangName())
     elseif msg == 'enable on' or msg == '启用' then
-        DB.enabled = true; print(L.tag, L.enabled .. ': ' .. L.on)
+        DB.enabled = true; StartDriver(); print(L.tag, L.enabled .. ': ' .. L.on)
     elseif msg == 'enable off' or msg == '禁用' then
-        DB.enabled = false; ClearWindow(); HideText(); print(L.tag, L.enabled .. ': ' .. L.off)
+        DB.enabled = false; driver:Hide(); ClearWindow(); HideText(); print(L.tag, L.enabled .. ': ' .. L.off)
     else
         print(L.tag, L.help)
     end
