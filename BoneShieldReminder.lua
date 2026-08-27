@@ -266,9 +266,17 @@ alertFrame:SetFrameStrata('DIALOG')
 alertFrame:EnableMouse(false)
 alertFrame:Hide()
 
-local alertText = alertFrame:CreateFontString(nil, 'OVERLAY')
+-- 继承内置 GameFontNormalHuge 字体对象：中文客户端自动用中文字形
+-- （STANDARD_TEXT_FONT/FRIZQT__.TTF 无中文字形，中文会渲染为空）
+local alertText = alertFrame:CreateFontString(nil, 'OVERLAY', 'GameFontNormalHuge')
 alertText:SetPoint('CENTER')
-alertText:SetFont(STANDARD_TEXT_FONT or [[Fonts\FRIZQT__.TTF]], 64, 'THICKOUTLINE')
+do
+    -- 在继承字体基础上放大到 64 号（GetFont 返回明文路径，无 secret 问题）
+    local ok, file = pcall(alertText.GetFont, alertText)
+    if ok and file then
+        alertText:SetFont(file, 64, 'THICKOUTLINE')
+    end
+end
 alertText:SetTextColor(1, 0.15, 0.15)
 
 local function PositionAlert()
@@ -591,6 +599,13 @@ end
 local function Test()
     ShowText()
     PlayVoice()
+    -- 自检：帧是否真正显示、文字是否设置成功
+    print(L.tag, ('test: shown=%s text=%q w=%.0f h=%.0f scale=%.2f'):format(
+        tostring(alertFrame:IsShown()),
+        tostring(alertText:GetText() or ''),
+        alertFrame:GetWidth() or -1,
+        alertFrame:GetHeight() or -1,
+        alertFrame:GetEffectiveScale() or 0))
 end
 
 SLASH_BONESHIELDREMINDER1 = '/bsr'
