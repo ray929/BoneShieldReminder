@@ -279,6 +279,9 @@ do
 end
 alertText:SetTextColor(1, 0.15, 0.15)
 
+-- 帧给足尺寸：零尺寸帧上 CENTER 锚定的字体串在部分渲染路径下不绘制
+alertFrame:SetSize(600, 90)
+
 local function PositionAlert()
     local h = UIParent:GetHeight() or 768
     alertFrame:ClearAllPoints()
@@ -599,13 +602,15 @@ end
 local function Test()
     ShowText()
     PlayVoice()
-    -- 自检：帧是否真正显示、文字是否设置成功
-    print(L.tag, ('test: shown=%s text=%q w=%.0f h=%.0f scale=%.2f'):format(
+    -- 自检：帧显示状态 + FontString 实际渲染宽度（=0 说明字形没画出来）+ 字体路径
+    local okF, file = pcall(alertText.GetFont, alertText)
+    print(L.tag, ('test: shown=%s text=%q strW=%.0f frameW=%.0f alpha=%.2f'):format(
         tostring(alertFrame:IsShown()),
         tostring(alertText:GetText() or ''),
+        alertText:GetStringWidth() or -1,
         alertFrame:GetWidth() or -1,
-        alertFrame:GetHeight() or -1,
-        alertFrame:GetEffectiveScale() or 0))
+        alertText:GetAlpha() or -1))
+    print(L.tag, ('  font=%s flags-not-checked'):format(tostring(okF and file or 'nil')))
 end
 
 SLASH_BONESHIELDREMINDER1 = '/bsr'
