@@ -172,8 +172,9 @@ local function FrameActive(f)
 end
 
 ---------------------------------------------------------------- CDM 帧池
+-- CDM 的 buff 配置条目帧是常驻的（不随 buff 消失而释放，IsActive 才反映 buff 状态），
+-- 所以帧列表为空 = 用户没把条目拖进 CDM。
 local bsFrames, ossFrames = {}, {}
-local sawBs, sawOss   -- 本会话是否曾找到过对应 CDM 帧（区分"未配置"和"帧被池化释放"）
 
 local function AddFrame(list, f)
     for i = 1, #list do if list[i] == f then return end end
@@ -233,10 +234,10 @@ local function ScanCdmFrames()
         local f = all[i]
         if f.GetCooldownID then
             if FrameIsSpell(f, BS_ID_SET) then
-                AddFrame(bsFrames, f); sawBs = true
+                AddFrame(bsFrames, f)
             end
             if FrameIsSpell(f, OSSUARY_ID_SET) then
-                AddFrame(ossFrames, f); sawOss = true
+                AddFrame(ossFrames, f)
             end
         end
     end
@@ -345,8 +346,8 @@ end
 local function UpdateCdmState()
     if not IsBlood() then HideText() return end
 
-    -- 仅在本会话从未见过对应帧时才提示未配置（帧被池化释放≠未配置）
-    if not sawBs or not sawOss then
+    -- CDM 缺少骨盾/埋骨之所任一条目（帧为空=未配置）：常驻配置提示
+    if #bsFrames == 0 or #ossFrames == 0 then
         ClearWindow()   -- ClearWindow 内部会 HideText（撤旧提示）
         ShowSetupText()
         return
@@ -548,8 +549,8 @@ local function PrintStatus()
         L.langName, LangName()))
     print('  ' .. (IsBlood() and L.bloodYes or L.bloodNo))
     print(('  %s: %s | %s: %s'):format(
-        L.cdmBs, sawBs and (L.cdmFound .. ' x' .. #bsFrames) or L.cdmMiss,
-        L.cdmOss, sawOss and (L.cdmFound .. ' x' .. #ossFrames) or L.cdmMiss))
+        L.cdmBs, #bsFrames > 0 and (L.cdmFound .. ' x' .. #bsFrames) or L.cdmMiss,
+        L.cdmOss, #ossFrames > 0 and (L.cdmFound .. ' x' .. #ossFrames) or L.cdmMiss))
     if state.bsUp and state.timerEnd > 0 then
         print(('  timer: %.1fs left'):format(math.max(state.timerEnd - GetTime(), 0)))
     else
