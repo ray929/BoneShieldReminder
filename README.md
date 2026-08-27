@@ -12,6 +12,7 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 - Pure 12.1 design: aura stack/duration data is secret in combat, so the addon **never reads aura values**. Existence is tracked entirely through the Blizzard Cooldown Manager (CDM) — the aura icons Blizzard renders itself.
 - **Requirement:** drag **Bone Shield** and **Ossuary** into the Cooldown Manager (Esc → Edit Mode → Cooldown Manager). If either is missing, a persistent yellow notice on screen reminds you until configured. Run `/bsr` to check tracking status of each entry.
 - Only Blood Death Knights get the logic; other classes/specs stay completely idle.
+- `/bsr sichuan` switches to **Sichuan dialect** voice (`voice-sichuan.mp3`) separately from the text language.
 
 ## Commands
 
@@ -20,6 +21,7 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 - `/bsr sound on|off` — voice reminder on/off
 - `/bsr text on|off` — flashing text on/off
 - `/bsr lang auto|cn|en` — alert/voice language
+- `/bsr sichuan` — toggle Sichuan dialect voice (overrides language voice)
 - `/bsr enable on|off` — master toggle
 
 
@@ -39,6 +41,7 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 - 纯 12.1 设计：战斗中光环层数/时间都是保密值，插件**从不读取光环数值**。存在性判断完全依赖暴雪冷却管理器（CDM）——即暴雪自己渲染的光环图标。
 - **前提条件**：请把**骨盾**和**埋骨之所**拖入冷却管理器（Esc → 编辑模式 → 冷却管理器）。任一缺失时，屏幕上会常驻黄色提示文字，直到配置完成。可用 `/bsr` 分别查看两个条目的监控状态。
 - 只有鲜血死亡骑士才启用提醒逻辑，其他职业/专精完全静默。
+- `/bsr sichuan` 可切换**四川话**语音，独立于文字语言设置。
 
 ## 命令
 
@@ -47,4 +50,5 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 - `/bsr sound on|off` — 语音提醒开关
 - `/bsr text on|off` — 闪烁文字开关
 - `/bsr lang auto|cn|en` — 提醒/语音语言
+- `/bsr sichuan` — 切换四川话语音（覆盖当前语言版本）
 - `/bsr enable on|off` — 总开关

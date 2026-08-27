@@ -64,9 +64,10 @@ local function ApplyLang()
         L.sound = '语音'
         L.text = '文字'
         L.langName = '语言'
+        L.sichuanOn, L.sichuanOff = '四川话', '标准语音'
         L.langAuto, L.langCn, L.langEn = '跟随客户端', '中文', '英语'
         L.help = '/bsr test 预览；/bsr dump 枚举CDM光环；/bsr sound on|off 语音；/bsr text on|off 文字；'
-            .. '/bsr lang auto|cn|en 语言；/bsr enable on|off 总开关'
+            .. '/bsr lang auto|cn|en 语言；/bsr sichuan 切换四川话；/bsr enable on|off 总开关'
         L.bloodYes, L.bloodNo = '鲜血死亡骑士', '非鲜血死亡骑士（插件待机）'
         L.cdmBs, L.cdmOss = '骨盾(CDM)', '埋骨之所(CDM)'
         L.cdmFound, L.cdmMiss = '已监控', '缺失'
@@ -80,9 +81,10 @@ local function ApplyLang()
         L.sound = 'voice'
         L.text = 'text'
         L.langName = 'language'
+        L.sichuanOn, L.sichuanOff = 'Sichuan dialect', 'standard voice'
         L.langAuto, L.langCn, L.langEn = 'auto (client)', 'Chinese', 'English'
         L.help = '/bsr test preview; /bsr dump list CDM auras; /bsr sound on|off voice; /bsr text on|off text; '
-            .. '/bsr lang auto|cn|en language; /bsr enable on|off master toggle'
+            .. '/bsr lang auto|cn|en language; /bsr sichuan toggle Sichuan dialect; /bsr enable on|off master toggle'
         L.bloodYes, L.bloodNo = 'Blood Death Knight', 'not Blood DK (addon idle)'
         L.cdmBs, L.cdmOss = 'Bone Shield (CDM)', 'Ossuary (CDM)'
         L.cdmFound, L.cdmMiss = 'tracked', 'missing'
@@ -96,6 +98,7 @@ local DEFAULTS = {
     sound   = true,
     text    = true,
     lang    = 'auto',
+    sichuan = false,
 }
 
 ---------------------------------------------------------------- 工具
@@ -284,8 +287,9 @@ end
 
 local function PlayVoice()
     if not DB or not DB.sound then return end
+    local suffix = DB.sichuan and 'sichuan' or L.soundLang
     local path = ('Interface\\AddOns\\%s\\Sounds\\voice-%s.mp3')
-        :format(ADDON_NAME, L.soundLang)
+        :format(ADDON_NAME, suffix)
     pcall(PlaySoundFile, path, 'Master')
 end
 
@@ -581,11 +585,12 @@ end
 
 local function PrintStatus()
     print(L.tag, ('%s | Interface %d'):format(ADDON_NAME, select(4, GetBuildInfo()) or 0))
-    print(('  %s: %s | %s: %s | %s: %s | %s: %s'):format(
+    print(('  %s: %s | %s: %s | %s: %s | %s: %s | %s: %s'):format(
         L.enabled, DB.enabled and L.on or L.off,
         L.sound, DB.sound and L.on or L.off,
         L.text, DB.text and L.on or L.off,
-        L.langName, LangName()))
+        L.langName, LangName(),
+        DB.sichuan and L.sichuanOn or L.sichuanOff))
     print('  ' .. (IsBlood() and L.bloodYes or L.bloodNo))
     print(('  %s: %s | %s: %s'):format(
         L.cdmBs, #bsFrames > 0 and (L.cdmFound .. ' x' .. #bsFrames) or L.cdmMiss,
@@ -636,6 +641,9 @@ function SlashCmdList.BONESHIELDREMINDER(msg)
         DB.lang = msg:match('(%a+)%s*$')
         ApplyLang()
         print(L.tag, L.langName .. ': ' .. LangName())
+    elseif msg == 'sichuan' or msg == '四川话' then
+        DB.sichuan = not DB.sichuan
+        print(L.tag, L.sound .. ': ' .. (DB.sichuan and L.sichuanOn or L.sichuanOff))
     elseif msg == 'enable on' or msg == '启用' then
         DB.enabled = true; StartDriver(); print(L.tag, L.enabled .. ': ' .. L.on)
     elseif msg == 'enable off' or msg == '禁用' then
