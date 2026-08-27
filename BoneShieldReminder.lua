@@ -289,9 +289,9 @@ local function PositionAlert()
 end
 
 local function alertOnUpdate()
-    -- 注意：WoW Lua 的三角函数以"度"为单位，360 度 = 一个周期
-    -- GetTime()*120 → 周期 3 秒，|sin| 后每 1.5 秒一个明暗脉冲（约 0.7 次/秒）
-    alertText:SetAlpha(0.35 + 0.65 * math.abs(math.sin(GetTime() * 120)))
+    -- 慢速方波闪烁：亮 1 秒、暗 1 秒（3 秒展示期内约一次完整明暗切换）
+    local bright = math.floor(GetTime()) % 2 == 0
+    alertText:SetAlpha(bright and 1 or 0.25)
 end
 
 local function PlayVoice()
@@ -324,6 +324,7 @@ end
 local function ShowSetupText()
     if not DB.text then return end
     if state.showingSetup then return end   -- 已在显示，避免重复设置
+    if alertFrame:IsShown() then return end -- 提醒红字显示期间不抢占（其 showingSetup 必为 false）
     state.showingSetup = true
     state.hideAt = nil
     PositionAlert()
@@ -360,9 +361,13 @@ local function UpdateCdmState()
     if not IsBlood() then HideText() return end
 
     -- CDM 缺少骨盾/埋骨之所任一条目（帧为空=未配置）：
-    -- 战斗中静默（不打扰），非战斗中由驱动循环显示配置提示
+    -- 重置状态，但不打断正在显示的提醒文字（否则 0.5 秒一拍反复掐掉红字 = 疯狂闪烁）
     if #bsFrames == 0 or #ossFrames == 0 then
-        ClearWindow()   -- ClearWindow 内部会 HideText（撤旧提示）
+        state.bsUp, state.ossUp = false, false
+        state.timerEnd, state.alerted = 0, false
+        if not (alertFrame:IsShown() and not state.showingSetup) then
+            HideText()
+        end
         return
     end
 
