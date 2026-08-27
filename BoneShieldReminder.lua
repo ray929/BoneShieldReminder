@@ -271,10 +271,10 @@ alertFrame:Hide()
 local alertText = alertFrame:CreateFontString(nil, 'OVERLAY', 'GameFontNormalHuge')
 alertText:SetPoint('CENTER')
 do
-    -- 在继承字体基础上放大到 64 号（GetFont 返回明文路径，无 secret 问题）
+    -- 在继承字体基础上设置字号（GetFont 返回明文路径，无 secret 问题）
     local ok, file = pcall(alertText.GetFont, alertText)
     if ok and file then
-        alertText:SetFont(file, 64, 'THICKOUTLINE')
+        alertText:SetFont(file, 32, 'THICKOUTLINE')
     end
 end
 alertText:SetTextColor(1, 0.15, 0.15)
