@@ -1,15 +1,17 @@
 # BoneShieldReminder
 
-A lightweight Blood Death Knight reminder addon for retail (mainline) 12.x.
+A lightweight Blood Death Knight reminder addon for retail (mainline) 12.1.
 It watches your **Bone Shield** and tells you the moment you need to refresh it.
 
 ## Features
 
-- Big flashing **"Bone Shield!"** warning in the upper third of the screen when Bone Shield is below 5 stacks or has less than 5 seconds left.
-- Voice reminder at the same moment (English or Chinese, follows your client language by default).
-- Built for 12.x restrictions: Bone Shield always lasts 30s, so the addon runs its own countdown reset by every Bone Shield generator (Marrowrend, Death's Caress, Gorefiend's Grasp, Dancing Rune Weapon); aura values are never required to be readable.
-- Stack tracking without reading stack counts: the **Ossuary** buff only exists while Bone Shield is at 5+ stacks, so its presence/absence answers the question even inside restricted content. Your own buff's existence is checked directly, with the Blizzard Cooldown Manager aura icon (isActive) as a fallback.
-- Alert automatically clears when you refresh Bone Shield, and the timer is deleted when the buff drops entirely.
+- One-shot voice + flashing **"Bone Shield!"** text (3 seconds) the moment either of these happens:
+  - your 25s internal countdown expires (Bone Shield lasts a fixed 30s, so the last 5 seconds are the danger window);
+  - the **Ossuary** buff (only present at 5+ Bone Shield stacks) drops off.
+- Casting any Bone Shield generator (Marrowrend, Death's Caress, Gorefiend's Grasp, Dancing Rune Weapon) instantly clears the alert and restarts the countdown.
+- Pure 12.1 design: aura stack/duration data is secret in combat, so the addon **never reads aura values**. Existence is tracked entirely through the Blizzard Cooldown Manager (CDM) — the aura icons Blizzard renders itself.
+- **Requirement:** drag **Bone Shield** and **Ossuary** into the Cooldown Manager (Esc → Edit Mode → Cooldown Manager). If they are missing, a persistent yellow notice on screen reminds you until configured.
+- Only Blood Death Knights get the logic; other classes/specs stay completely idle.
 
 ## Commands
 
@@ -20,32 +22,23 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 - `/bsr lang auto|cn|en` — alert/voice language
 - `/bsr enable on|off` — master toggle
 
-## Compatibility
-
-Retail (mainline) 12.1+; only activates on Blood Death Knights.
-
-## Credits
-
-Author: ray929. The 12.x aura-restriction approach follows the proven techniques used by KiraUI-Plugin and ActionbarEnhanced.
-
-## Note
-
-For the low-stack warning to work inside Mythic+ (where aura values are hidden), add **Ossuary** to a Cooldown Manager buff bar — the addon reads whether that icon is active.
 
 ---
 
 # 骨盾提醒
 
-一个轻量的鲜血死亡骑士提醒插件（正式服 12.x）。
+一个轻量的鲜血死亡骑士提醒插件（正式服 12.1）。
 它全程盯着你的**骨盾**，在需要补盾的那一瞬间告诉你。
 
 ## 功能
 
-- 骨盾低于 5 层、或剩余时间不足 5 秒时，屏幕上方约 1/3 处闪烁大字**"补骨盾"**。
-- 同一时刻播放语音提醒（中文或英语，默认跟随客户端语言）。
-- 针对 12.x 限制设计：骨盾固定持续 30 秒，插件用自己的倒计时——每次施放会刷新骨盾的技能（骨髓打击、死亡之攫、腐烂之握、符文武器幻舞）都会重置它，完全不依赖光环数值可读。
-- 不读层数也能判断层数：**骨匣**增益只在骨盾 ≥5 层时存在，看它在不在就知道是否低于 5 层，受限的副本内容中同样有效。自身 buff 的存在性直接查询，并可用暴雪冷却管理器的光环图标（isActive）兜底。
-- 刷新骨盾后提醒自动消失；骨盾彻底消失时定时器随之删除。
+- 以下任一情况发生的瞬间，语音 + 闪烁大字**"补骨盾"**显示 3 秒（单次提醒）：
+  - 内部 25 秒倒计时到点（骨盾固定持续 30 秒，最后 5 秒是危险窗口）；
+  - **埋骨之所**增益消失（它只在骨盾 ≥5 层时存在）。
+- 施放任意产生骨盾的技能（骨髓打击、死亡之攫、腐烂之握、符文武器幻舞）时，提醒立即消失并重新开始 25 秒倒计时。
+- 纯 12.1 设计：战斗中光环层数/时间都是保密值，插件**从不读取光环数值**。存在性判断完全依赖暴雪冷却管理器（CDM）——即暴雪自己渲染的光环图标。
+- **前提条件**：请把**骨盾**和**埋骨之所**拖入冷却管理器（Esc → 编辑模式 → 冷却管理器）。若未配置，屏幕上会常驻黄色提示文字，直到配置完成。
+- 只有鲜血死亡骑士才启用提醒逻辑，其他职业/专精完全静默。
 
 ## 命令
 
@@ -55,15 +48,3 @@ For the low-stack warning to work inside Mythic+ (where aura values are hidden),
 - `/bsr text on|off` — 闪烁文字开关
 - `/bsr lang auto|cn|en` — 提醒/语音语言
 - `/bsr enable on|off` — 总开关
-
-## 兼容性
-
-正式服（mainline）12.1+；仅对鲜血死亡骑士生效。
-
-## 致谢
-
-作者：ray929。12.x 光环限制的应对方案参考了 KiraUI-Plugin 与 ActionbarEnhanced 的成熟做法。
-
-## 说明
-
-若希望低层数提醒在史诗钥石（光环数值被隐藏）中生效，请把**骨匣**添加到冷却管理器的增益栏——插件通过该图标是否激活来判断层数。

@@ -1,25 +1,31 @@
 -- BoneShieldReminder 骨盾提醒
--- 鲜血死亡骑士（Blood DK）骨盾监控提醒插件（正式服 12.x）
+-- 鲜血死亡骑士（Blood DK）骨盾监控提醒插件（正式服 12.1）
 --
--- 触发逻辑（事件驱动，非持续判断）：
---   1. 骨盾获得时启动 25 秒倒计时，25 秒到点时语音+文字 3 秒提醒一次；
---   2. 骨匣（Ossuary，骨盾 >= 5 层增益）消失时语音+文字 3 秒提醒一次；
---   3. 施放任意会产生/刷新骨盾的技能时，立即隐藏文字；
---   4. 骨盾彻底消失时停止一切提醒；平时无固定提醒。
+-- 触发逻辑（事件驱动，纯 CDM 实现，不使用 C_UnitAuras）：
+--   1. 骨盾存在时启动 25 秒倒计时（骨盾固定持续 30 秒），到点时语音+文字 3 秒提醒一次；
+--   2. 埋骨之所（Ossuary，骨盾 >= 5 层增益）消失时语音+文字 3 秒提醒一次；
+--   3. 施放任意会产生/刷新骨盾的技能时，立即隐藏文字并重置倒计时；
+--   4. 骨盾彻底消失时停止一切提醒。
+--
+-- 前提条件：玩家需把「骨盾」和「埋骨之所」拖入暴雪冷却管理器（CDM）。
+-- 若未检测到对应 CDM 条目，屏幕 1/3 处常驻提示文字，指导玩家配置。
 --
 -- 12.x 环境限制应对：
---   * 自身 buff 存在性用 C_UnitAuras.GetPlayerAuraBySpellID 判断；
---   * 不可读时兜底暴雪冷却管理器（CDM）光环图标的 IsActive()，再兜底 IsShown+alpha；
---   * 骨盾固定 30 秒，插件用 25 秒倒计时覆盖最危险的最后 5 秒窗口，不依赖真实 expirationTime。
+--   * 光环数据（层数/时间）在战斗中是 secret，本插件从不读取；
+--   * 存在性判断完全依赖 CDM 光环图标的 IsActive() / IsShown+alpha
+--     （暴雪自己消费 secret 后落地的明文布尔）；
+--   * 骨盾固定 30 秒，用 25 秒倒计时覆盖最危险的最后 5 秒窗口。
 
 local ADDON_NAME = ...
-local VERSION = '1.0.1'
+local VERSION = '2.0.0'
 
 ---------------------------------------------------------------- 常量
-local BONE_SHIELD = 195181   -- 骨盾
-local OSSUARY     = 219786   -- 骨匣（骨盾 >= 5 层时身上的增益 buff）
-local WARN_AFTER  = 25       -- 骨盾存在 25 秒时提醒（覆盖最后 5 秒）
-local TEXT_DURATION = 3      -- 文字显示时长
+local BONE_SHIELD  = 195181   -- 骨盾
+local OSSUARY      = 219786   -- 埋骨之所（常规 ID）
+local OSSUARY_ALT  = 219788   -- 埋骨之所（12.1 部分环境下实际出现的 ID）
+local WARN_AFTER   = 25       -- 骨盾存在 25 秒时提醒（覆盖最后 5 秒）
+local TEXT_DURATION = 3       -- 提醒文字显示时长
+local CDM_SCAN_INTERVAL = 2   -- CDM 帧扫描间隔（秒）
 
 -- 会产生/刷新骨盾的技能
 local REFRESH_IDS = {
@@ -31,6 +37,7 @@ local REFRESH_IDS = {
 }
 
 local VIEWERS = { 'BuffIconCooldownViewer', 'BuffBarCooldownViewer' }
+local OSSUARY_ID_SET = { [OSSUARY] = true, [OSSUARY_ALT] = true }
 
 ---------------------------------------------------------------- 本地化
 local LOCALE = GetLocale()
@@ -46,6 +53,7 @@ local function ApplyLang()
     if zh then
         L.soundLang = 'cn'
         L.alertText = '补骨盾'
+        L.setupText = '请将「骨盾」和「埋骨之所」拖入冷却管理器 (CDM)'
         L.tag = '|cff71d5ff[骨盾提醒]|r'
         L.on, L.off = '开', '关'
         L.enabled = '插件'
@@ -56,9 +64,12 @@ local function ApplyLang()
         L.help = '/bsr test 预览；/bsr sound on|off 语音；/bsr text on|off 文字；'
             .. '/bsr lang auto|cn|en 语言；/bsr enable on|off 总开关'
         L.bloodYes, L.bloodNo = '鲜血死亡骑士', '非鲜血死亡骑士（插件待机）'
+        L.cdmOk = 'CDM 监控正常'
+        L.cdmMissing = 'CDM 缺少骨盾/埋骨之所条目，请将其拖入冷却管理器'
     else
         L.soundLang = 'en'
         L.alertText = 'Bone Shield!'
+        L.setupText = 'Drag "Bone Shield" and "Ossuary" into the Cooldown Manager (CDM)'
         L.tag = '|cff71d5ff[BoneShieldReminder]|r'
         L.on, L.off = 'on', 'off'
         L.enabled = 'addon'
@@ -69,6 +80,8 @@ local function ApplyLang()
         L.help = '/bsr test preview; /bsr sound on|off voice; /bsr text on|off text; '
             .. '/bsr lang auto|cn|en language; /bsr enable on|off master toggle'
         L.bloodYes, L.bloodNo = 'Blood Death Knight', 'not Blood DK (addon idle)'
+        L.cdmOk = 'CDM monitoring OK'
+        L.cdmMissing = 'CDM missing Bone Shield/Ossuary entries, please drag them into the Cooldown Manager'
     end
 end
 
@@ -82,8 +95,6 @@ local DEFAULTS = {
 }
 
 ---------------------------------------------------------------- 工具
-local GPA = C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID
-
 local function IsSecret(v)
     local ok, res = pcall(function() return issecretvalue and issecretvalue(v) end)
     return ok and res or false
@@ -110,14 +121,14 @@ local function IsBlood()
     return spec == 1
 end
 
----------------------------------------------------------------- CDM 光环图标兜底
-local function CooldownMatches(cooldownID, want)
+---------------------------------------------------------------- CDM 帧匹配
+local function CooldownMatches(cooldownID, ids)
     if not cooldownID or IsSecret(cooldownID) then return false end
     local get = C_CooldownViewer and C_CooldownViewer.GetCooldownViewerCooldownInfo
     if not get then return false end
     local ok, info = pcall(get, cooldownID)
     if not ok or not info then return false end
-    local function eq(v) return not IsSecret(v) and v == want end
+    local function eq(v) return not IsSecret(v) and ids[v] end
     if eq(info.spellID) or eq(info.linkedSpellID)
         or eq(info.overrideSpellID) or eq(info.overrideTooltipSpellID) then
         return true
@@ -131,10 +142,12 @@ local function CooldownMatches(cooldownID, want)
     return false
 end
 
-local function FrameIsSpell(f, want)
+local BS_ID_SET = { [BONE_SHIELD] = true }
+
+local function FrameIsSpell(f, ids)
     if not f or not f.GetCooldownID then return false end
     local ok, id = pcall(f.GetCooldownID, f)
-    if ok and id then return CooldownMatches(id, want) end
+    if ok and id then return CooldownMatches(id, ids) end
     return false
 end
 
@@ -152,75 +165,64 @@ local function FrameActive(f)
     return true
 end
 
+---------------------------------------------------------------- CDM 帧池
 local bsFrames, ossFrames = {}, {}
 
-local function MergeFrames(list, found)
-    for i = 1, #found do
-        local f, dup = found[i], false
-        for j = 1, #list do if list[j] == f then dup = true break end end
-        if not dup then list[#list + 1] = f end
-    end
-end
-
-local function ScanCdmFrames()
-    local bsFound, ossFound = {}, {}
-    for v = 1, #VIEWERS do
-        local viewer = _G[VIEWERS[v]]
-        if viewer and viewer.GetChildren then
-            local ok, n = pcall(function() return select('#', viewer:GetChildren()) end)
-            if ok and type(n) == 'number' then
-                for i = 1, n do
-                    local okC, f = pcall(function() return select(i, viewer:GetChildren()) end)
-                    if okC and f and f.GetCooldownID then
-                        if FrameIsSpell(f, BONE_SHIELD) then bsFound[#bsFound + 1] = f end
-                        if FrameIsSpell(f, OSSUARY) then ossFound[#ossFound + 1] = f end
-                    end
-                end
-            end
+local function CollectChildren(viewer, bsFound, ossFound)
+    if not viewer or not viewer.GetChildren then return end
+    local ok, n = pcall(function() return select('#', viewer:GetChildren()) end)
+    if not ok or type(n) ~= 'number' then return end
+    for i = 1, n do
+        local okC, f = pcall(function() return select(i, viewer:GetChildren()) end)
+        if okC and f and f.GetCooldownID then
+            if FrameIsSpell(f, BS_ID_SET) then bsFound[#bsFound + 1] = f end
+            if FrameIsSpell(f, OSSUARY_ID_SET) then ossFound[#ossFound + 1] = f end
         end
     end
-    MergeFrames(bsFrames, bsFound)
-    MergeFrames(ossFrames, ossFound)
 end
 
-local function PruneList(list, want)
-    for i = #list, 1, -1 do
-        if not FrameIsSpell(list[i], want) then table.remove(list, i) end
+-- 全量扫描 CDM 帧（周期调用 + 事件触发调用）
+local function ScanCdmFrames()
+    -- 先清理池化帧（池化复用的帧可能已换绑其他技能）
+    for i = #bsFrames, 1, -1 do
+        if not FrameIsSpell(bsFrames[i], BS_ID_SET) then table.remove(bsFrames, i) end
+    end
+    for i = #ossFrames, 1, -1 do
+        if not FrameIsSpell(ossFrames[i], OSSUARY_ID_SET) then table.remove(ossFrames, i) end
+    end
+
+    local bsFound, ossFound = {}, {}
+    for v = 1, #VIEWERS do
+        CollectChildren(_G[VIEWERS[v]], bsFound, ossFound)
+    end
+    for i = 1, #bsFound do
+        local f, dup = bsFound[i], false
+        for j = 1, #bsFrames do if bsFrames[j] == f then dup = true break end end
+        if not dup then bsFrames[#bsFrames + 1] = f end
+    end
+    for i = 1, #ossFound do
+        local f, dup = ossFound[i], false
+        for j = 1, #ossFrames do if ossFrames[j] == f then dup = true break end end
+        if not dup then ossFrames[#ossFrames + 1] = f end
     end
 end
 
-local function CdmUp(list, want)
-    PruneList(list, want)
-    if #list == 0 then return nil end
+local function CdmUp(list)
+    if #list == 0 then return false end
     for i = 1, #list do
         if FrameActive(list[i]) then return true end
     end
     return false
 end
 
----------------------------------------------------------------- 光环查询
-local function AuraPresent(spellID)
-    if not GPA then return nil end
-    local ok, aura = pcall(GPA, spellID)
-    if ok and aura then return true end
-    return false
-end
-
-local function BoneShieldUp()
-    local p = AuraPresent(BONE_SHIELD)
-    if p == true then return true end
-    local c = CdmUp(bsFrames, BONE_SHIELD)
-    if c ~= nil then return c end
-    return p
-end
-
-local function OssuaryUp()
-    local p = AuraPresent(OSSUARY)
-    if p == true then return true end
-    local c = CdmUp(ossFrames, OSSUARY)
-    if c ~= nil then return c end
-    return p
-end
+---------------------------------------------------------------- 状态（提前声明供界面函数引用）
+local state = {
+    bsUp = false,      -- 骨盾当前是否存在
+    ossUp = false,     -- 埋骨之所当前是否存在
+    timerEnd = 0,      -- 25 秒倒计时结束时间
+    alerted = false,   -- 当前窗口是否已经触发过提醒
+    showingSetup = false,  -- 当前显示的是配置提示还是提醒
+}
 
 ---------------------------------------------------------------- 提醒界面
 local alertFrame = CreateFrame('Frame', 'BoneShieldReminderAlert', UIParent)
@@ -251,14 +253,17 @@ local function PlayVoice()
 end
 
 local function HideText()
+    state.showingSetup = false
     alertFrame:Hide()
     alertFrame:SetScript('OnUpdate', nil)
 end
 
 local function ShowText()
     if not DB.text then return end
+    state.showingSetup = false
     PositionAlert()
     alertText:SetText(L.alertText)
+    alertText:SetTextColor(1, 0.15, 0.15)
     alertFrame:SetScript('OnUpdate', alertOnUpdate)
     alertFrame:Show()
     C_Timer.After(TEXT_DURATION, function()
@@ -266,25 +271,21 @@ local function ShowText()
     end)
 end
 
+-- 配置缺失提示（常驻，黄色，不闪烁）
+local function ShowSetupText()
+    if not DB.text then return end
+    if state.showingSetup then return end   -- 已在显示，避免重复设置
+    state.showingSetup = true
+    PositionAlert()
+    alertText:SetText(L.setupText)
+    alertText:SetTextColor(1, 0.82, 0)
+    alertFrame:SetScript('OnUpdate', nil)
+    alertText:SetAlpha(1)
+    alertFrame:Show()
+end
+
 ---------------------------------------------------------------- 状态机
-local state = {
-    bsUp = false,      -- 骨盾当前是否存在
-    ossUp = false,     -- 骨匣当前是否存在
-    timerEnd = 0,      -- 25 秒倒计时结束时间
-    alerted = false,   -- 当前窗口是否已经触发过提醒
-}
-
-local ticker
-
-local function StartTicker()
-    if not ticker then ticker = C_Timer.NewTicker(0.5, Tick) end
-end
-
-local function StopTicker()
-    if ticker then ticker:Cancel() ticker = nil end
-end
-
-local function TriggerAlert(reason)
+local function TriggerAlert()
     if state.alerted then return end
     state.alerted = true
     ShowText()
@@ -294,7 +295,6 @@ end
 local function ResetWindow()
     state.timerEnd = GetTime() + WARN_AFTER
     state.alerted = false
-    StartTicker()
 end
 
 local function ClearWindow()
@@ -303,38 +303,44 @@ local function ClearWindow()
     state.timerEnd = 0
     state.alerted = false
     HideText()
-    StopTicker()
 end
 
--- 检测骨盾/骨匣存在性变化，在变化瞬间做触发或重置
-local function UpdateAuraState()
-    local bsUp = BoneShieldUp()
-    local ossUp = OssuaryUp()
-
-    if bsUp ~= nil then
-        if bsUp and not state.bsUp then
-            state.bsUp = true
-            ResetWindow()
-        elseif not bsUp and state.bsUp then
-            ClearWindow()
-        end
+-- 由 CDM 帧状态变化驱动
+local function UpdateCdmState()
+    if #bsFrames == 0 and #ossFrames == 0 then
+        -- CDM 未配置骨盾/埋骨之所：常驻配置提示
+        ClearWindow()   -- ClearWindow 内部会 HideText（撤配置提示）
+        ShowSetupText()
+        return
     end
 
-    if ossUp ~= nil then
-        if ossUp and not state.ossUp then
-            state.ossUp = true
-        elseif not ossUp and state.ossUp then
-            state.ossUp = false
-            -- 骨匣消失且骨盾仍在：触发提醒
-            if state.bsUp then TriggerAlert('ossuary') end
-        end
+    -- CDM 条目存在：若配置提示在显示则撤下（不打断正常提醒文字）
+    if state.showingSetup then HideText() end
+
+    local bsUp = CdmUp(bsFrames)
+    local ossUp = CdmUp(ossFrames)
+
+    if bsUp and not state.bsUp then
+        state.bsUp = true
+        ResetWindow()
+    elseif not bsUp and state.bsUp then
+        ClearWindow()
+        return
+    end
+
+    if ossUp and not state.ossUp then
+        state.ossUp = true
+    elseif not ossUp and state.ossUp then
+        state.ossUp = false
+        -- 埋骨之所消失且骨盾仍在：触发提醒
+        if state.bsUp then TriggerAlert() end
     end
 end
 
 function Tick()
     if not DB or not DB.enabled or not IsBlood() then return end
     if state.bsUp and state.timerEnd > 0 and GetTime() >= state.timerEnd then
-        TriggerAlert('timer')
+        TriggerAlert()
     end
 end
 
@@ -345,7 +351,6 @@ local function RegisterEvents()
     evt:RegisterEvent('PLAYER_ENTERING_WORLD')
     evt:RegisterEvent('PLAYER_SPECIALIZATION_CHANGED')
     evt:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED', 'player')
-    evt:RegisterUnitEvent('UNIT_AURA', 'player')
 end
 
 evt:RegisterEvent('ADDON_LOADED')
@@ -371,20 +376,15 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
 
     if event == 'PLAYER_ENTERING_WORLD' then
         ScanCdmFrames()
-        local bsUp = BoneShieldUp()
-        local ossUp = OssuaryUp()
-        if bsUp then
-            state.bsUp = true
-            state.ossUp = (ossUp == true)
-            ResetWindow()
-        end
+        UpdateCdmState()
         return
     end
 
     if event == 'PLAYER_SPECIALIZATION_CHANGED' then
         if arg1 and arg1 ~= 'player' then return end
-        ClearWindow()
+        if not IsBlood() then ClearWindow() HideText() return end
         ScanCdmFrames()
+        UpdateCdmState()
         return
     end
 
@@ -399,16 +399,20 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
         end
         return
     end
-
-    if event == 'UNIT_AURA' then
-        UpdateAuraState()
-        return
-    end
 end)
 
----------------------------------------------------------------- 慢速兜底扫描
-C_Timer.NewTicker(5, function()
-    if DB and DB.enabled then ScanCdmFrames() end
+---------------------------------------------------------------- 周期任务
+-- CDM 帧扫描 + 状态更新（轻量：帧数通常个位数）
+C_Timer.NewTicker(CDM_SCAN_INTERVAL, function()
+    if not DB or not DB.enabled then return end
+    if not IsBlood() then return end
+    ScanCdmFrames()
+    UpdateCdmState()
+end)
+
+-- 25 秒倒计时检查
+C_Timer.NewTicker(0.5, function()
+    if DB and DB.enabled then Tick() end
 end)
 
 ---------------------------------------------------------------- 命令
@@ -427,6 +431,11 @@ local function PrintStatus()
         L.text, DB.text and L.on or L.off,
         L.langName, LangName()))
     print('  ' .. (IsBlood() and L.bloodYes or L.bloodNo))
+    if #bsFrames > 0 or #ossFrames > 0 then
+        print('  ' .. L.cdmOk)
+    else
+        print('  ' .. L.cdmMissing)
+    end
     if state.bsUp and state.timerEnd > 0 then
         print(('  timer: %.1fs left'):format(math.max(state.timerEnd - GetTime(), 0)))
     else
@@ -465,7 +474,7 @@ function SlashCmdList.BONESHIELDREMINDER(msg)
     elseif msg == 'enable on' or msg == '启用' then
         DB.enabled = true; print(L.tag, L.enabled .. ': ' .. L.on)
     elseif msg == 'enable off' or msg == '禁用' then
-        DB.enabled = false; ClearWindow(); print(L.tag, L.enabled .. ': ' .. L.off)
+        DB.enabled = false; ClearWindow(); HideText(); print(L.tag, L.enabled .. ': ' .. L.off)
     else
         print(L.tag, L.help)
     end
