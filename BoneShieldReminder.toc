@@ -6,9 +6,9 @@
 ## Notes-zhCN: 鲜血死亡骑士骨盾提醒：层数低于 5 层或即将结束时，屏幕闪烁大字并语音提醒补骨盾。
 ## Author: ray929
 ## Version: @project-version@
-## X-Curse-Project-ID: 0
+## X-Curse-Project-ID: 1670838
 ## IconTexture: Interface\Icons\ABILITY_DEATHKNIGHT_BONESHIELD
-## SavedVariablesPerCharacter: BoneShieldReminderDB
+## SavedVariables: BoneShieldReminderDB
 ## DefaultState: enabled
 ## Category: Combat
 
