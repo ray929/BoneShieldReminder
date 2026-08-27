@@ -5,7 +5,7 @@
 ## Notes: Blood Death Knight Bone Shield reminder - flashing text and voice warning when stacks drop below 5 or the buff is about to expire.
 ## Notes-zhCN: 鲜血死亡骑士骨盾提醒：层数低于 5 层或即将结束时，屏幕闪烁大字并语音提醒补骨盾。
 ## Author: ray929
-## Version: 2.0.0
+## Version: 1.0.1
 ## IconTexture: Interface\Icons\ABILITY_DEATHKNIGHT_BONESHIELD
 ## SavedVariablesPerCharacter: BoneShieldReminderDB
 ## DefaultState: enabled

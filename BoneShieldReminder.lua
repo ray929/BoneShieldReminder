@@ -17,7 +17,7 @@
 --   * 骨盾固定 30 秒，用 25 秒倒计时覆盖最危险的最后 5 秒窗口。
 
 local ADDON_NAME = ...
-local VERSION = '2.0.0'
+local VERSION = '1.0.1'
 
 ---------------------------------------------------------------- 常量
 local BONE_SHIELD  = 195181   -- 骨盾
@@ -38,6 +38,12 @@ local REFRESH_IDS = {
 
 local VIEWERS = { 'BuffIconCooldownViewer', 'BuffBarCooldownViewer' }
 local OSSUARY_ID_SET = { [OSSUARY] = true, [OSSUARY_ALT] = true }
+
+-- 诊断用：枚举 CDM 全部查看器（含冷却类，参考 ActionbarEnhanced）
+local ALL_VIEWERS = {
+    'EssentialCooldownViewer', 'UtilityCooldownViewer',
+    'BuffIconCooldownViewer', 'BuffBarCooldownViewer',
+}
 
 ---------------------------------------------------------------- 本地化
 local LOCALE = GetLocale()
@@ -61,7 +67,7 @@ local function ApplyLang()
         L.text = '文字'
         L.langName = '语言'
         L.langAuto, L.langCn, L.langEn = '跟随客户端', '中文', '英语'
-        L.help = '/bsr test 预览；/bsr sound on|off 语音；/bsr text on|off 文字；'
+        L.help = '/bsr test 预览；/bsr dump 枚举CDM光环；/bsr sound on|off 语音；/bsr text on|off 文字；'
             .. '/bsr lang auto|cn|en 语言；/bsr enable on|off 总开关'
         L.bloodYes, L.bloodNo = '鲜血死亡骑士', '非鲜血死亡骑士（插件待机）'
         L.cdmBs, L.cdmOss = '骨盾(CDM)', '埋骨之所(CDM)'
@@ -77,7 +83,7 @@ local function ApplyLang()
         L.text = 'text'
         L.langName = 'language'
         L.langAuto, L.langCn, L.langEn = 'auto (client)', 'Chinese', 'English'
-        L.help = '/bsr test preview; /bsr sound on|off voice; /bsr text on|off text; '
+        L.help = '/bsr test preview; /bsr dump list CDM auras; /bsr sound on|off voice; /bsr text on|off text; '
             .. '/bsr lang auto|cn|en language; /bsr enable on|off master toggle'
         L.bloodYes, L.bloodNo = 'Blood Death Knight', 'not Blood DK (addon idle)'
         L.cdmBs, L.cdmOss = 'Bone Shield (CDM)', 'Ossuary (CDM)'
@@ -425,6 +431,86 @@ local function LangName()
     return L.langAuto
 end
 
+---------------------------------------------------------------- 诊断：枚举 CDM 全部光环（名字 - ID）
+-- 参考 ActionbarEnhanced/Manual.lua：itemFramePool:EnumerateActive() 优先，
+-- 无则兜底 GetItemFrames()；cooldownID 直读 frame 字段再兜底 GetCooldownID()。
+local function DumpCdmAuras()
+    print(L.tag, 'CDM auras:')
+    local seen, count = {}, 0
+    for v = 1, #ALL_VIEWERS do
+        local viewer = _G[ALL_VIEWERS[v]]
+        if viewer then
+            -- 收集活动帧
+            local frames
+            if viewer.itemFramePool and viewer.itemFramePool.EnumerateActive then
+                local ok, iter = pcall(viewer.itemFramePool.EnumerateActive, viewer.itemFramePool)
+                if ok and iter then
+                    frames = {}
+                    for f in iter do frames[#frames + 1] = f end
+                end
+            end
+            if not frames and viewer.GetItemFrames then
+                local ok, fr = pcall(viewer.GetItemFrames, viewer)
+                if ok and type(fr) == 'table' then frames = fr end
+            end
+
+            if frames then
+                for i = 1, #frames do
+                    local f = frames[i]
+                    local cdID = f.cooldownID or (f.cooldownInfo and f.cooldownInfo.cooldownID)
+                    if not cdID and f.GetCooldownID then
+                        local ok, id = pcall(f.GetCooldownID, f)
+                        if ok then cdID = id end
+                    end
+                    if cdID and not IsSecret(cdID)
+                        and C_CooldownViewer and C_CooldownViewer.GetCooldownViewerCooldownInfo then
+                        local ok, info = pcall(C_CooldownViewer.GetCooldownViewerCooldownInfo, cdID)
+                        if ok and info then
+                            -- 收集全部候选 ID（spellID/override/tooltip/linked）
+                            local ids = {}
+                            local function add(id)
+                                if id and id > 0 and not IsSecret(id) and not seen[id] then
+                                    seen[id] = true
+                                    ids[#ids + 1] = id
+                                end
+                            end
+                            add(info.spellID)
+                            add(info.overrideSpellID)
+                            add(info.overrideTooltipSpellID)
+                            add(info.linkedSpellID)
+                            if type(info.linkedSpellIDs) == 'table' then
+                                for _, id in ipairs(info.linkedSpellIDs) do add(id) end
+                            end
+
+                            for j = 1, #ids do
+                                local id = ids[j]
+                                if not seen['__dumped' .. id] then
+                                    seen['__dumped' .. id] = true
+                                    count = count + 1
+                                    local name = '?'
+                                    if C_Spell and C_Spell.GetSpellInfo then
+                                        local okN, si = pcall(C_Spell.GetSpellInfo, id)
+                                        if okN and si and si.name then name = si.name end
+                                    end
+                                    -- 标注插件关心的两个光环
+                                    local mark = ''
+                                    if id == BONE_SHIELD then mark = '  <- BONE_SHIELD' end
+                                    if OSSUARY_ID_SET[id] then mark = '  <- OSSUARY' end
+                                    print(('  [%s] %s - %d%s'):format(
+                                        ALL_VIEWERS[v]:gsub('CooldownViewer', ''), name, id, mark))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if count == 0 then
+        print('  (no CDM entries found - is anything tracked in the Cooldown Manager?)')
+    end
+end
+
 local function PrintStatus()
     print(L.tag, 'v' .. VERSION)
     print(('  %s: %s | %s: %s | %s: %s | %s: %s'):format(
@@ -457,6 +543,8 @@ function SlashCmdList.BONESHIELDREMINDER(msg)
 
     if msg == '' or msg == 'help' or msg == '状态' then
         PrintStatus()
+    elseif msg == 'dump' or msg == '枚举' then
+        DumpCdmAuras()
     elseif msg == 'test' or msg == '测试' then
         Test()
     elseif msg == 'sound on' or msg == '语音开' then
