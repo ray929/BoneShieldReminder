@@ -290,7 +290,8 @@ end
 
 local function alertOnUpdate()
     -- 注意：WoW Lua 的三角函数以"度"为单位，360 度 = 一个周期
-    alertText:SetAlpha(0.35 + 0.65 * math.abs(math.sin(GetTime() * 360)))
+    -- GetTime()*120 → 周期 3 秒，|sin| 后每 1.5 秒一个明暗脉冲（约 0.7 次/秒）
+    alertText:SetAlpha(0.35 + 0.65 * math.abs(math.sin(GetTime() * 120)))
 end
 
 local function PlayVoice()
