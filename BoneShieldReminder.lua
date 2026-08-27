@@ -25,7 +25,7 @@ local OSSUARY      = 219786   -- 埋骨之所（常规 ID）
 local OSSUARY_ALT  = 219788   -- 埋骨之所（12.1 部分环境下实际出现的 ID）
 local WARN_AFTER   = 25       -- 骨盾存在 25 秒时提醒（覆盖最后 5 秒）
 local TEXT_DURATION = 3       -- 提醒文字显示时长
-local CDM_SCAN_INTERVAL = 2   -- CDM 帧扫描间隔（秒）
+local CDM_SCAN_INTERVAL = 1   -- CDM 帧扫描间隔（秒）
 
 -- 会产生/刷新骨盾的技能
 local REFRESH_IDS = {
