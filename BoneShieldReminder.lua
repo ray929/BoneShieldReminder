@@ -340,12 +340,15 @@ end
 
 ---------------------------------------------------------------- 事件
 local evt = CreateFrame('Frame')
-evt:RegisterEvent('ADDON_LOADED')
-evt:RegisterEvent('PLAYER_ENTERING_WORLD')
-evt:RegisterEvent('PLAYER_SPECIALIZATION_CHANGED')
-evt:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED', 'player')
-evt:RegisterUnitEvent('UNIT_AURA', 'player')
 
+local function RegisterEvents()
+    evt:RegisterEvent('PLAYER_ENTERING_WORLD')
+    evt:RegisterEvent('PLAYER_SPECIALIZATION_CHANGED')
+    evt:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED', 'player')
+    evt:RegisterUnitEvent('UNIT_AURA', 'player')
+end
+
+evt:RegisterEvent('ADDON_LOADED')
 evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
     if event == 'ADDON_LOADED' then
         if arg1 ~= ADDON_NAME then return end
@@ -355,6 +358,12 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
         end
         DB = BoneShieldReminderDB
         ApplyLang()
+
+        -- 非死亡骑士职业：插件完全不启用，不注册任何事件
+        local ok, _, cls = pcall(UnitClass, 'player')
+        if ok and cls ~= 'DEATHKNIGHT' then return end
+
+        RegisterEvents()
         return
     end
 
