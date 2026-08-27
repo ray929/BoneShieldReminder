@@ -173,16 +173,44 @@ end
 
 ---------------------------------------------------------------- CDM 帧池
 local bsFrames, ossFrames = {}, {}
+local sawBs, sawOss   -- 本会话是否曾找到过对应 CDM 帧（区分"未配置"和"帧被池化释放"）
 
-local function CollectChildren(viewer, bsFound, ossFound)
-    if not viewer or not viewer.GetChildren then return end
-    local ok, n = pcall(function() return select('#', viewer:GetChildren()) end)
-    if not ok or type(n) ~= 'number' then return end
-    for i = 1, n do
-        local okC, f = pcall(function() return select(i, viewer:GetChildren()) end)
-        if okC and f and f.GetCooldownID then
-            if FrameIsSpell(f, BS_ID_SET) then bsFound[#bsFound + 1] = f end
-            if FrameIsSpell(f, OSSUARY_ID_SET) then ossFound[#ossFound + 1] = f end
+local function AddFrame(list, f)
+    for i = 1, #list do if list[i] == f then return end end
+    list[#list + 1] = f
+end
+
+-- 多源收集 viewer 的 item 帧（参考 ActionbarEnhanced/Manual.lua）：
+-- 1) itemFramePool:EnumerateActive —— 池化活动帧（含被隐藏的，最可靠）；
+-- 2) GetItemFrames —— 布局子帧（仅可见帧）；
+-- 3) GetChildren —— 直接子帧兜底。
+-- item frame 实际挂在 itemContainerFrame 下而非 viewer 直接子帧，单一来源必漏。
+local function CollectFrames(viewer, found, seen)
+    if not viewer then return end
+    if viewer.itemFramePool and viewer.itemFramePool.EnumerateActive then
+        local ok, iter = pcall(viewer.itemFramePool.EnumerateActive, viewer.itemFramePool)
+        if ok and iter then
+            for f in iter do
+                if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
+            end
+        end
+    end
+    if viewer.GetItemFrames then
+        local ok, frames = pcall(viewer.GetItemFrames, viewer)
+        if ok and type(frames) == 'table' then
+            for i = 1, #frames do
+                local f = frames[i]
+                if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
+            end
+        end
+    end
+    if viewer.GetChildren then
+        local ok, n = pcall(function() return select('#', viewer:GetChildren()) end)
+        if ok and type(n) == 'number' then
+            for i = 1, n do
+                local okC, f = pcall(function() return select(i, viewer:GetChildren()) end)
+                if okC and f and not seen[f] then seen[f] = true; found[#found + 1] = f end
+            end
         end
     end
 end
@@ -197,19 +225,20 @@ local function ScanCdmFrames()
         if not FrameIsSpell(ossFrames[i], OSSUARY_ID_SET) then table.remove(ossFrames, i) end
     end
 
-    local bsFound, ossFound = {}, {}
+    local all, seen = {}, {}
     for v = 1, #VIEWERS do
-        CollectChildren(_G[VIEWERS[v]], bsFound, ossFound)
+        CollectFrames(_G[VIEWERS[v]], all, seen)
     end
-    for i = 1, #bsFound do
-        local f, dup = bsFound[i], false
-        for j = 1, #bsFrames do if bsFrames[j] == f then dup = true break end end
-        if not dup then bsFrames[#bsFrames + 1] = f end
-    end
-    for i = 1, #ossFound do
-        local f, dup = ossFound[i], false
-        for j = 1, #ossFrames do if ossFrames[j] == f then dup = true break end end
-        if not dup then ossFrames[#ossFrames + 1] = f end
+    for i = 1, #all do
+        local f = all[i]
+        if f.GetCooldownID then
+            if FrameIsSpell(f, BS_ID_SET) then
+                AddFrame(bsFrames, f); sawBs = true
+            end
+            if FrameIsSpell(f, OSSUARY_ID_SET) then
+                AddFrame(ossFrames, f); sawOss = true
+            end
+        end
     end
 end
 
@@ -248,7 +277,8 @@ local function PositionAlert()
 end
 
 local function alertOnUpdate()
-    alertText:SetAlpha(0.35 + 0.65 * math.abs(math.sin(GetTime() * math.pi * 2)))
+    -- 注意：WoW Lua 的三角函数以"度"为单位，360 度 = 一个周期
+    alertText:SetAlpha(0.35 + 0.65 * math.abs(math.sin(GetTime() * 360)))
 end
 
 local function PlayVoice()
@@ -315,8 +345,8 @@ end
 local function UpdateCdmState()
     if not IsBlood() then HideText() return end
 
-    if #bsFrames == 0 or #ossFrames == 0 then
-        -- CDM 缺少骨盾/埋骨之所任一条目：常驻配置提示
+    -- 仅在本会话从未见过对应帧时才提示未配置（帧被池化释放≠未配置）
+    if not sawBs or not sawOss then
         ClearWindow()   -- ClearWindow 内部会 HideText（撤旧提示）
         ShowSetupText()
         return
@@ -400,10 +430,8 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
         if IsSecret(spellID) then return end
         if REFRESH_IDS[spellID] and IsBlood() then
             HideText()                -- 立即隐藏文字
-            state.alerted = false     -- 允许下一次危险窗口再次提醒
-            if state.bsUp then
-                ResetWindow()         -- 骨盾仍在则重置 25 秒倒计时
-            end
+            state.bsUp = true         -- 施放刷新技能即视为骨盾存在
+            ResetWindow()             -- 启用/重置 25 秒倒计时
         end
         return
     end
@@ -520,8 +548,8 @@ local function PrintStatus()
         L.langName, LangName()))
     print('  ' .. (IsBlood() and L.bloodYes or L.bloodNo))
     print(('  %s: %s | %s: %s'):format(
-        L.cdmBs, #bsFrames > 0 and L.cdmFound or L.cdmMiss,
-        L.cdmOss, #ossFrames > 0 and L.cdmFound or L.cdmMiss))
+        L.cdmBs, sawBs and (L.cdmFound .. ' x' .. #bsFrames) or L.cdmMiss,
+        L.cdmOss, sawOss and (L.cdmFound .. ' x' .. #ossFrames) or L.cdmMiss))
     if state.bsUp and state.timerEnd > 0 then
         print(('  timer: %.1fs left'):format(math.max(state.timerEnd - GetTime(), 0)))
     else
