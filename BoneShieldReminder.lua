@@ -288,12 +288,6 @@ local function PositionAlert()
     alertFrame:SetPoint('CENTER', UIParent, 'TOP', 0, -h / 3)
 end
 
-local function alertOnUpdate()
-    -- 慢速方波闪烁：亮 1 秒、暗 1 秒（3 秒展示期内约一次完整明暗切换）
-    local bright = math.floor(GetTime()) % 2 == 0
-    alertText:SetAlpha(bright and 1 or 0.25)
-end
-
 local function PlayVoice()
     if not DB or not DB.sound then return end
     local path = ('Interface\\AddOns\\%s\\Sounds\\voice-%s.mp3')
@@ -315,8 +309,7 @@ local function ShowText()
     PositionAlert()
     alertText:SetText(L.alertText)
     alertText:SetTextColor(1, 0.15, 0.15)
-    alertText:SetAlpha(1)
-    alertFrame:SetScript('OnUpdate', alertOnUpdate)
+    alertText:SetAlpha(0.75)
     alertFrame:Show()
 end
 
@@ -330,8 +323,7 @@ local function ShowSetupText()
     PositionAlert()
     alertText:SetText(L.setupText)
     alertText:SetTextColor(1, 0.82, 0)
-    alertText:SetAlpha(1)
-    alertFrame:SetScript('OnUpdate', nil)
+    alertText:SetAlpha(0.75)
     alertFrame:Show()
 end
 
