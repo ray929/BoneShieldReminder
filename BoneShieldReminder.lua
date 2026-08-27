@@ -110,10 +110,11 @@ local isDK
 local function IsBlood()
     if isDK == nil then
         local ok, _, cls = pcall(UnitClass, 'player')
-        if not ok or IsSecret(cls) then isDK = true return true end
-        isDK = (cls == 'DEATHKNIGHT')
+        if ok and not IsSecret(cls) then
+            isDK = (cls == 'DEATHKNIGHT')
+        end
     end
-    if not isDK then return false end
+    if isDK == false then return false end
     local spec
     if C_SpecializationInfo and C_SpecializationInfo.GetSpecialization then
         local ok, v = pcall(C_SpecializationInfo.GetSpecialization)
@@ -182,9 +183,8 @@ end
 
 -- 多源收集 viewer 的 item 帧（参考 ActionbarEnhanced/Manual.lua）：
 -- 1) itemFramePool:EnumerateActive —— 池化活动帧（含被隐藏的，最可靠）；
--- 2) GetItemFrames —— 布局子帧（仅可见帧）；
--- 3) GetChildren —— 直接子帧兜底。
--- item frame 实际挂在 itemContainerFrame 下而非 viewer 直接子帧，单一来源必漏。
+-- 2) GetItemFrames —— 布局子帧（仅可见帧）。
+-- 注：item frame 实际挂在 itemContainerFrame 下，GetChildren 只能拿到 viewer 直接子帧，兜底无效，已移除。
 local function CollectFrames(viewer, found, seen)
     if not viewer then return end
     if viewer.itemFramePool and viewer.itemFramePool.EnumerateActive then
@@ -201,15 +201,6 @@ local function CollectFrames(viewer, found, seen)
             for i = 1, #frames do
                 local f = frames[i]
                 if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
-            end
-        end
-    end
-    if viewer.GetChildren then
-        local ok, n = pcall(function() return select('#', viewer:GetChildren()) end)
-        if ok and type(n) == 'number' then
-            for i = 1, n do
-                local okC, f = pcall(function() return select(i, viewer:GetChildren()) end)
-                if okC and f and not seen[f] then seen[f] = true; found[#found + 1] = f end
             end
         end
     end
@@ -258,6 +249,7 @@ local state = {
     alerted = false,   -- 当前窗口是否已经触发过提醒
     showingSetup = false,  -- 当前显示的是配置提示还是提醒
     hideAt = nil,      -- 提醒文字自动隐藏时间（由驱动循环检查）
+    suppressAlertsUntil = nil, -- 施放刷新技能后的宽限期，避免 CDM 更新延迟导致误报
 }
 
 ---------------------------------------------------------------- 提醒界面
@@ -282,8 +274,11 @@ alertText:SetTextColor(1, 0.15, 0.15)
 -- 帧给足尺寸：零尺寸帧上 CENTER 锚定的字体串在部分渲染路径下不绘制
 alertFrame:SetSize(600, 90)
 
+local lastParentHeight = 0
 local function PositionAlert()
     local h = UIParent:GetHeight() or 768
+    if h == lastParentHeight then return end
+    lastParentHeight = h
     alertFrame:ClearAllPoints()
     alertFrame:SetPoint('CENTER', UIParent, 'TOP', 0, -h / 3)
 end
@@ -330,6 +325,7 @@ end
 ---------------------------------------------------------------- 状态机
 local function TriggerAlert()
     if state.alerted then return end
+    if state.suppressAlertsUntil and GetTime() < state.suppressAlertsUntil then return end
     state.alerted = true
     ShowText()
     PlayVoice()
@@ -421,10 +417,10 @@ driver:SetScript('OnUpdate', function()
     UpdateCdmState()
 
     -- 4. 非战斗中：CDM 未配置则常驻提示；战斗中静默
-    if not InCombatLockdown() then
-        if #bsFrames == 0 or #ossFrames == 0 then
-            ShowSetupText()
-        end
+    if InCombatLockdown() then
+        if state.showingSetup then HideText() end
+    elseif #bsFrames == 0 or #ossFrames == 0 then
+        ShowSetupText()
     end
 end)
 
@@ -489,6 +485,8 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
             HideText()                -- 立即隐藏文字
             state.bsUp = true         -- 施放刷新技能即视为骨盾存在
             ResetWindow()             -- 启用/重置 25 秒倒计时
+            -- CDM 帧更新通常晚于施法成功事件；宽限 0.8 秒，防止下一拍扫描把瞬态空窗误判为骨盾消失
+            state.suppressAlertsUntil = GetTime() + 0.8
         end
         return
     end
