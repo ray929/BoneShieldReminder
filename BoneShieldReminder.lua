@@ -17,7 +17,6 @@
 --   * 骨盾固定 30 秒，用 25 秒倒计时覆盖最危险的最后 5 秒窗口。
 
 local ADDON_NAME = ...
-local VERSION = '1.0.1'
 
 ---------------------------------------------------------------- 常量
 local BONE_SHIELD  = 195181   -- 骨盾
@@ -581,7 +580,7 @@ local function DumpCdmAuras()
 end
 
 local function PrintStatus()
-    print(L.tag, 'v' .. VERSION)
+    print(L.tag, ('%s | Interface %d'):format(ADDON_NAME, select(4, GetBuildInfo()) or 0))
     print(('  %s: %s | %s: %s | %s: %s | %s: %s'):format(
         L.enabled, DB.enabled and L.on or L.off,
         L.sound, DB.sound and L.on or L.off,

@@ -1,0 +1,6 @@
+package-as: BoneShieldReminder
+enable-nolib-creation: no
+
+ignore:
+  - docs
+  - README.md
