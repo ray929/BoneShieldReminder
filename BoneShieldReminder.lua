@@ -618,7 +618,6 @@ local function Test()
 end
 
 SLASH_BONESHIELDREMINDER1 = '/bsr'
-SLASH_BONESHIELDREMINDER2 = '/骨盾'
 function SlashCmdList.BONESHIELDREMINDER(msg)
     if not DB then return end
     msg = (msg or ''):lower():gsub('%s+', ' '):gsub('^%s+', ''):gsub('%s+$', '')

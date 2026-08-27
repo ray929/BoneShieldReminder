@@ -45,7 +45,7 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 
 ## 命令
 
-- `/bsr` 或 `/骨盾` — 状态与帮助
+- `/bsr` — 状态与帮助
 - `/bsr test` — 预览提醒效果（文字 + 语音）
 - `/bsr sound on|off` — 语音提醒开关
 - `/bsr text on|off` — 闪烁文字开关
