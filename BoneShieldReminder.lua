@@ -375,7 +375,11 @@ local function UpdateCdmState()
         state.bsUp = true
         ResetWindow()
     elseif not bsUp and state.bsUp then
-        ClearWindow()
+        -- 骨盾消失：战斗中（被消耗/被驱散/手动点掉）立即提醒补盾；
+        -- 非战斗中静默（脱战前后掉盾属常态，不打扰）
+        local inCombat = InCombatLockdown()
+        ClearWindow()   -- 先清理（alerted 复位），保证此次提醒能触发
+        if inCombat then TriggerAlert() end
         return
     end
 
