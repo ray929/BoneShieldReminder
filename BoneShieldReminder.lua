@@ -64,8 +64,8 @@ local function ApplyLang()
         L.help = '/bsr test 预览；/bsr sound on|off 语音；/bsr text on|off 文字；'
             .. '/bsr lang auto|cn|en 语言；/bsr enable on|off 总开关'
         L.bloodYes, L.bloodNo = '鲜血死亡骑士', '非鲜血死亡骑士（插件待机）'
-        L.cdmOk = 'CDM 监控正常'
-        L.cdmMissing = 'CDM 缺少骨盾/埋骨之所条目，请将其拖入冷却管理器'
+        L.cdmBs, L.cdmOss = '骨盾(CDM)', '埋骨之所(CDM)'
+        L.cdmFound, L.cdmMiss = '已监控', '缺失'
     else
         L.soundLang = 'en'
         L.alertText = 'Bone Shield!'
@@ -80,8 +80,8 @@ local function ApplyLang()
         L.help = '/bsr test preview; /bsr sound on|off voice; /bsr text on|off text; '
             .. '/bsr lang auto|cn|en language; /bsr enable on|off master toggle'
         L.bloodYes, L.bloodNo = 'Blood Death Knight', 'not Blood DK (addon idle)'
-        L.cdmOk = 'CDM monitoring OK'
-        L.cdmMissing = 'CDM missing Bone Shield/Ossuary entries, please drag them into the Cooldown Manager'
+        L.cdmBs, L.cdmOss = 'Bone Shield (CDM)', 'Ossuary (CDM)'
+        L.cdmFound, L.cdmMiss = 'tracked', 'missing'
     end
 end
 
@@ -307,9 +307,11 @@ end
 
 -- 由 CDM 帧状态变化驱动
 local function UpdateCdmState()
-    if #bsFrames == 0 and #ossFrames == 0 then
-        -- CDM 未配置骨盾/埋骨之所：常驻配置提示
-        ClearWindow()   -- ClearWindow 内部会 HideText（撤配置提示）
+    if not IsBlood() then HideText() return end
+
+    if #bsFrames == 0 or #ossFrames == 0 then
+        -- CDM 缺少骨盾/埋骨之所任一条目：常驻配置提示
+        ClearWindow()   -- ClearWindow 内部会 HideText（撤旧提示）
         ShowSetupText()
         return
     end
@@ -431,11 +433,9 @@ local function PrintStatus()
         L.text, DB.text and L.on or L.off,
         L.langName, LangName()))
     print('  ' .. (IsBlood() and L.bloodYes or L.bloodNo))
-    if #bsFrames > 0 or #ossFrames > 0 then
-        print('  ' .. L.cdmOk)
-    else
-        print('  ' .. L.cdmMissing)
-    end
+    print(('  %s: %s | %s: %s'):format(
+        L.cdmBs, #bsFrames > 0 and L.cdmFound or L.cdmMiss,
+        L.cdmOss, #ossFrames > 0 and L.cdmFound or L.cdmMiss))
     if state.bsUp and state.timerEnd > 0 then
         print(('  timer: %.1fs left'):format(math.max(state.timerEnd - GetTime(), 0)))
     else
