@@ -2,19 +2,45 @@
 -- 鲜血死亡骑士（Blood DK）骨盾监控提醒插件（正式服 12.1）
 --
 -- 触发逻辑（事件驱动，纯 CDM 实现，不使用 C_UnitAuras）：
---   1. 骨盾存在时启动 25 秒倒计时（骨盾固定持续 30 秒），到点时语音+文字 3 秒提醒一次；
---   2. 埋骨之所（Ossuary，骨盾 >= 5 层增益）消失时语音+文字 3 秒提醒一次；
---   3. 施放任意会产生/刷新骨盾的技能时，立即隐藏文字并重置倒计时；
---   4. 骨盾彻底消失时停止一切提醒。
+--   1. 骨盾出现时启动倒计时（骨盾固定持续 30 秒），约剩 5 秒时语音+红字提醒一次，
+--      同时给 CDM 里的骨盾图标盖上脉冲红蒙版（视觉提醒，直到补盾或窗口重置）；
+--   2. 埋骨之所（Ossuary，骨盾 >= 5 层增益）消失时语音+红字提醒一次；
+--   3. 骨盾彻底消失时停止一切提醒；战斗中掉盾立即提醒，脱战前后掉盾静默。
+--   4. 施放任意会产生/刷新骨盾的技能时，立即隐藏文字、撤掉蒙版并重置倒计时。
+--      "会刷新"这件事取决于**前置天赋有没有点**（符文刃舞←无餍狂刃；死亡之握/血魔之握/
+--      憎恶附肢←集骨者），所以每个技能都过一道天赋闸门（见文件上方的 GATES 表）；
+--      没点天赋却当成刷新 → 倒计时被无谓重置 → 该提醒时反而不提醒。
+--   5. 三条判据各有自己的红字文案（/bsr test 1|2|3 可逐条预览）：
+--        bsGone  骨盾没了      ← 骨盾连续 1 秒读到不在场，且处于战斗中
+--        ossGone 骨盾层数不够  ← 埋骨之所掉了、骨盾仍在
+--        warn    骨盾快没了    ← 倒计时到点（提前预警）
+--      它们可能在同一拍或半秒内接连成立，所以 2 秒内只发一次声（ALERT_GAP）——
+--      重复发声纯属噪音，但**文字不吞**，会换成最新那条判据的话。
+--      语音不分条：中文播 voice-cn.mp3、英文播 voice-en.mp3（刻意保持一条）。
 --
 -- 前提条件：玩家需把「骨盾」和「埋骨之所」拖入暴雪冷却管理器（CDM）。
--- 若未检测到对应 CDM 条目，屏幕 1/3 处常驻提示文字，指导玩家配置。
+-- 若持续检测不到对应 CDM 条目，屏幕 1/3 处常驻提示文字，指导玩家配置。
+-- 两条光环**各自独立**：埋骨之所那条万一在 CDM 里追踪不到，骨盾这一路照样完整可用
+-- （倒计时 + 掉盾提醒），只是少一条"层数不够"的增强提醒 —— 不会整块停摆。
 --
 -- 12.x 环境限制应对：
 --   * 光环数据（层数/时间）在战斗中是 secret，本插件从不读取；
---   * 存在性判断完全依赖 CDM 光环图标的 IsActive() / IsShown+alpha
+--   * 存在性判断完全依赖 CDM 光环图标的 isActive 字段 / IsShown+alpha
 --     （暴雪自己消费 secret 后落地的明文布尔）；
---   * 骨盾固定 30 秒，用 25 秒倒计时覆盖最危险的最后 5 秒窗口。
+--   * 骨盾固定 30 秒，倒计时提前 6 秒触发（含检测延迟补偿，玩家看到约剩 5 秒），
+--     覆盖最危险的窗口。
+--
+-- 读数三态：读不到 != 没有了
+--   帧状态只有三种：在场 / 不在场 / 读不到。第三态一律"不下结论" —— 既不触发提醒，
+--   也不清除既有状态。把"读不到"当成"buff 没了"，会在 CDM 重建帧池、或换皮插件
+--   重排图标时凭空造出一次"补骨盾"误报。
+--   同理，"不在场"需连续成立 1 秒（DOWN_GRACE）才被承认。
+--
+-- 本文件的判定核心移植自 BloodDeathKnightHelper/BoneShield.lua（那边用真机 + 离线测试
+-- 反复踩出来的版本）。**故意保留的差异**：
+--   * 仍是单文件、命令仍是 /bsr（那边是多文件 + /bdk）；
+--   * 语音不分三条判据（那边中文三条分文件），语言可手动切换（那边强制跟随客户端）；
+--   * 无四川话语音（本插件已移除该功能及 Sounds/voice-sichuan.mp3）。
 
 local ADDON_NAME = ...
 
@@ -22,17 +48,177 @@ local ADDON_NAME = ...
 local BONE_SHIELD  = 195181   -- 骨盾
 local OSSUARY      = 219786   -- 埋骨之所（常规 ID）
 local OSSUARY_ALT  = 219788   -- 埋骨之所（12.1 部分环境下实际出现的 ID）
-local WARN_AFTER   = 25       -- 骨盾存在 25 秒时提醒（覆盖最后 5 秒）
+local BONE_SHIELD_TIME = 30   -- 骨盾固定持续时间（秒）
+-- 提前多久提醒。名义上提前 6 秒，扣掉检测延迟（驱动 0.5 秒一拍：发现骨盾亮起最多晚
+-- 0.5 秒、到点又最多晚 0.5 秒触发，平均合计约 0.5 秒），玩家实际看到的是"还剩 5 秒"
+-- 左右。想让提醒更早/更晚，只改这一个数。
+local WARN_LEAD    = 6
+local WARN_AFTER   = BONE_SHIELD_TIME - WARN_LEAD   -- = 24，倒计时长度
 local TEXT_DURATION = 3       -- 提醒文字显示时长
+-- 三条判据完全可能在同一拍或半秒内接连成立：最典型的是倒计时到点的那一拍，恰好
+-- "骨盾读到不在场"也刚满 1 秒去抖。半秒内连播两句话纯属噪音，所以给"真的发声"加一个
+-- 最小间隔；**但文字不吞** —— 走这条分支时会把红字换成最新那条判据的文案
+-- （"快没了" → "没了" 本身就是升级信息）。
+-- 注意这个间隔要**大于**上面那个 0.5s 的对齐窗口、又必须**小于**骨盾真到期时的间隔
+-- （到点提醒 → 6 秒后真掉盾 → 再报），否则会把"骨盾真的没了"那一声误吞。2 秒两头都安全。
+local ALERT_GAP    = 2.0
+local DOWN_GRACE   = 1.0      -- "不在场"需连续成立多久才被承认。必须明显大于驱动周期（0.5s），
+                              -- 否则去抖就等于"一拍读数直接下结论"，等于没有去抖
+local ABSENT_GRACE = 3        -- CDM 条目"持续"扫不到多久才算没配置（池化帧会瞬态消失）
 
--- 会产生/刷新骨盾的技能
+-- 会**获得/刷新骨盾层数**的技能。骨盾只要涨层，30 秒持续时间就被整体刷新，
+-- 所以施放这些技能 = 倒计时必须重新起算；漏检就会在骨盾其实还剩十几秒时提前喊话。
+--
+-- 值 = "持续刷新窗口"秒数：
+--   0  → 瞬时型：施放那一刻刷新一次
+--   >0 → 持续型：该技能在 N 秒里反复拉怪，骨盾被一次次刷新，倒计时得一路跟着推迟
+--
+-- 依据（12.1，逐条在 warcraft.wiki.gg 核实 + 游戏内实测，别凭印象往里加/删）：
+--   195182  Marrowrend           骨髓打击 —— 骨盾的主来源（Bone Shield 页明写）
+--   195292  Death's Caress       死神的抚摩 —— 描述 "generating 2 Bone Shield charges"
+--   49028   Dancing Rune Weapon  符文刃舞 —— 给 5 层。⚠️ 技能自身描述**不提骨盾**
+--                              （12.1 只有 "mirrors your melee attacks" + 30% 招架），
+--                              给层数的其实是**天赋无餍狂刃 Insatiable Blade**(377637)：
+--                              "Dancing Rune Weapon's cooldown is reduced by 30 sec and
+--                               now generates 5 Bone Shield charges"（12.0.0 改的）。
+--                              游戏内实测确认（DRW 后骨盾刷回 30 秒 / 5 层）。
+--                              只看技能描述就会以为它不产骨盾 —— 我们因此误删过一次。
+--   49576   Death Grip           死亡之握 ┐ 集骨者天赋（Bone Collector, 458572）：
+--   108199  Gorefiend's Grasp   血魔之握 ┘ "When you would pull an enemy generate
+--   1263569 Abomination Limb    憎恶附肢   1 charge of Bone Shield"，Affects 正是前两个；
+--                                        憎恶附肢由 12.0.0 重做而来，2026-03-06 的 hotfix
+--                                        专门修过"点集骨者时它不给骨盾"的问题。
+-- 另：439843 查无此技能（wiki 搜索零命中），当初就是猜的，已删，别再捡回来。
 local REFRESH_IDS = {
-    [195182] = true,  -- 骨髓打击 Marrowrend
-    [195292] = true,  -- 死亡之攫 Death's Caress
-    [108199] = true,  -- 腐烂之握 Gorefiend's Grasp
-    [49028]  = true,  -- 符文武器幻舞 Dancing Rune Weapon
-    [439843] = true,  -- 12.x 可能加骨盾层数的变体
+    [195182]  = 0,   -- Marrowrend 骨髓打击
+    [195292]  = 0,   -- Death's Caress 死神的抚摩（给 2 层）
+    [49028]   = 0,   -- Dancing Rune Weapon 符文刃舞（天赋给 5 层，见上）
+    [49576]   = 0,   -- Death Grip 死亡之握
+    [108199]  = 0,   -- Gorefiend's Grasp 血魔之握
+    [1263569] = 12,  -- Abomination Limb 憎恶附肢：持续 12 秒、每秒拉一次
 }
+
+-- ============================ 前置天赋闸门 ============================
+-- 上面几个技能**是不是真的产骨盾，取决于有没有点对应天赋**。没点却把施法当刷新，
+-- 倒计时会被无谓重置 → 该提醒的时候不提醒（漏报）；反过来漏掉一个真会刷新的技能，
+-- 则会在骨盾还剩十几秒时就喊话（误报）。两种错都要防，所以给每个技能配一道闸门。
+--
+-- 值 = 该技能的**前置天赋**法术 ID（id 逐个在 warcraft.wiki.gg 核实）：
+local GATES = {
+    [49028]   = 377637,  -- 符文刃舞 ← 无餍狂刃 Insatiable Blade
+                         --   "Dancing Rune Weapon's cooldown is reduced by 30 sec and
+                         --    **now generates 5 Bone Shield charges**"（12.0.0 起）
+                         --   ⚠️ 技能自身描述不提骨盾，给层数写在这个天赋里
+    [49576]   = 458572,  -- 死亡之握 ┐
+    [108199]  = 458572,  -- 血魔之握 ├ 集骨者 Bone Collector：
+    [1263569] = 458572,  -- 憎恶附肢 ┘   "When you would pull an enemy generate 1 charge
+                         --                 of Bone Shield"，Affects 正是前两个；
+                         --                憎恶附肢由 2026-03-06 的 hotfix 明确也会给层
+}
+-- 骨髓打击 / 死神的抚摩没有前置天赋（骨盾的本体来源），不在表里 = 闸门常开。
+
+-- 显示名一律**运行时问客户端**（`C_Spell.GetSpellName(id)`），不硬编码任何译名。
+-- 法术名是**本地化的静态数据**：中文客户端返回中文名、英文客户端返回英文名，
+-- 所以连 zh / en 两份表都不用维护 —— 客户端哪天改译名，插件自动跟上。
+-- —— 硬编码曾经把三个名字全写错（"无餍狂刃"写成"不竭之刃"、"集骨者"写成"拾骨者"、
+-- "憎恶附肢"写成"憎恶之肢"）。判定只认 ID，名字没有任何硬编码的理由。
+-- 兜底 `spell:ID`：真读不到（API 缺失 / ID 不存在 / 12.x 哪天把它 secret 化）也只是
+-- 名字难看，不影响判定，更不会打出一张骗人的表。
+-- 缓存**只存成功结果**：某次调用失败（比如战斗中受限）不会把失败钉死，下次还会重试。
+local nameCache = {}
+local function SpellName(id)
+    local hit = nameCache[id]
+    if hit then return hit end
+    local CS = _G.C_Spell
+    local ok, n = pcall(function()
+        local v
+        if CS and CS.GetSpellName then
+            v = CS.GetSpellName(id)
+        elseif _G.GetSpellInfo then
+            v = _G.GetSpellInfo(id)          -- 11.0 起 C_Spell 版取代了它，留作退路
+        end
+        if type(v) ~= 'string' or v == '' then return nil end
+        if issecretvalue and issecretvalue(v) then return nil end   -- secret 值不能进 format
+        return v
+    end)
+    if ok and type(n) == 'string' then
+        nameCache[id] = n
+        return n
+    end
+    return 'spell:' .. tostring(id)
+end
+
+-- 核对表的行结构：**显式有序**。pairs 的顺序每登录一次都可能不同，玩家会以为插件
+-- 在乱跳甚至以为出错，所以顺序写死。
+--   每个天赋一行，箭头后面是它管辖的技能；没有前置天赋的技能单列一段，标"常开"。
+-- ⚠️ 增删 REFRESH_IDS / GATES 后必须同步这里。
+local GATE_ROWS = {
+    { talent = 377637, skills = { 49028 } },
+    { talent = 458572, skills = { 49576, 108199, 1263569 } },
+}
+local UNGATED_SKILLS = { 195182, 195292 }
+
+-- 闸门缓存：天赋ID → true / false / nil(读不到)。
+-- **天赋是静态数据**（只有非战斗时才能改），所以打赢一次缓存起来重复用，战斗中
+-- 绝不调用检测 API —— 12.x 的 secret 体系里，战斗中能问什么、不能问什么很难穷举，
+-- 而"静态数据在非战斗时读一次"天然绕开这个雷区。
+local gateCache = {}
+local gateCacheAt = nil
+
+-- 前向声明：核对表的打印函数定义在文件下半部分（它要用 L 文案表，而 L 是在本地化那段
+-- 才建的），RefreshGates 在它之前 —— 先占个名字，调用处判 nil 就行。
+local PrintGateReport
+
+-- 读"玩家有没有学会这个法术"。天赋点出来后，那个被动法术就进了玩家的法术列表，
+-- 所以 IsSpellKnown 系列能直接反映天赋有没有点。
+-- 返回 true / false / nil（nil = 没有任何可用读数，调用方据此 fail-open）。
+local function GateRead(spellID)
+    -- 12.x：C_SpellBook.IsSpellKnown（11.2.0 起，替代已废弃的 IsPlayerSpell）。
+    -- 三个都试：不同客户端/版本上留下的可能不是同一套，多一条退路不亏。
+    local fns = {
+        C_SpellBook and C_SpellBook.IsSpellKnown,
+        C_Spell and C_Spell.IsSpellKnown,
+        IsPlayerSpell,
+    }
+    for i = 1, #fns do
+        local f = fns[i]
+        if type(f) == 'function' then
+            local ok, v = pcall(f, spellID)
+            -- 只认真正的 boolean：secret 值不是 boolean，pcall 失败也不是 ——
+            -- 这两种都算"读不到"，继续找下一个 API。
+            if ok and type(v) == 'boolean' then return v end
+        end
+    end
+    return nil
+end
+
+-- 重读全部闸门。战斗中直接放弃（下次脱战后驱动循环会补），返回是否真的读了。
+local function RefreshGates()
+    if InCombatLockdown() then return false end
+    local seen = {}
+    for _, tid in pairs(GATES) do
+        if not seen[tid] then
+            seen[tid] = true
+            gateCache[tid] = GateRead(tid)
+        end
+    end
+    gateCacheAt = GetTime()
+    -- 读到之后顺手核对一次（内容没变它自己会吞掉，不会刷屏）
+    if PrintGateReport then PrintGateReport() end
+    return true
+end
+
+-- 这个技能此刻算不算刷新源。
+-- ⚠️ 读不到天赋时 **fail-open**（当作点了）：读不到是"我们不知道"，不是"玩家没点"。
+-- 这时维持改动前的行为（一律当刷新源），代价最多是漏一次预警 —— 比反过来的
+-- "天赋明明点了却被我们判成没点、于是真掉盾时才喊"要轻得多。
+local function GateOpen(spellID)
+    local tid = GATES[spellID]
+    if not tid then return true end        -- 无前置天赋：常开
+    local v = gateCache[tid]
+    if v == nil then return true end       -- 读不到：不冤枉它
+    return v
+end
 
 local VIEWERS = { 'BuffIconCooldownViewer', 'BuffBarCooldownViewer' }
 local OSSUARY_ID_SET = { [OSSUARY] = true, [OSSUARY_ALT] = true }
@@ -47,6 +233,13 @@ local ALL_VIEWERS = {
 local LOCALE = GetLocale()
 local L = {}
 
+-- 前向声明：ApplyLang 要读 DB.lang，而 DB 是在下面"设置"那一段才建的。
+-- ⚠️ 少了这一行，ApplyLang 里的 DB 会解析成**全局** DB（= nil）→ lang 恒为 'auto'
+--    → 语言永远"跟随客户端"：/bsr lang 看起来生效（LangName() 读的是模块级的 DB，
+--    打印出来的标签会变），但 L 表一个字都不会切，文字和语音照旧。
+--    （语言是本地化的东西，别的字段都不受影响，所以这个 bug 非常不显眼。）
+local DB
+
 local function ApplyLang()
     local lang = DB and DB.lang or 'auto'
     local zh
@@ -55,50 +248,161 @@ local function ApplyLang()
     else zh = (LOCALE:sub(1, 2) == 'zh') end
 
     if zh then
-        L.soundLang = 'cn'
-        L.alertText = '补骨盾'
         L.setupText = '请将「骨盾」和「埋骨之所」拖入冷却管理器 (CDM)'
+        L.setupNoBs = '未在冷却管理器中找到「骨盾」，请把「骨盾」拖入 (CDM)'
+        L.setupNoOss = '未在冷却管理器中找到「埋骨之所」：骨盾倒计时仍照常工作（这条可选）'
         L.tag = '|cff71d5ff[骨盾提醒]|r'
         L.on, L.off = '开', '关'
         L.enabled = '插件'
         L.sound = '语音'
         L.text = '文字'
+        L.flash = '图标蒙版'
         L.langName = '语言'
-        L.sichuanOn, L.sichuanOff = '四川话', '标准语音'
         L.langAuto, L.langCn, L.langEn = '跟随客户端', '中文', '英语'
-        L.help = '/bsr test 预览；/bsr dump 枚举CDM光环；/bsr sound on|off 语音；/bsr text on|off 文字；'
-            .. '/bsr lang auto|cn|en 语言；/bsr sichuan 切换四川话；/bsr enable on|off 总开关'
+        L.help = '/bsr test [1|2|3] 预览三种提醒；/bsr dump 诊断（CDM 条目 + 帧读数）；'
+            .. '/bsr sound on|off 语音；/bsr text on|off 文字；/bsr flash on|off 图标蒙版；'
+            .. '/bsr lang auto|cn|en 语言；/bsr enable on|off 总开关'
         L.bloodYes, L.bloodNo = '鲜血死亡骑士', '非鲜血死亡骑士（插件待机）'
         L.cdmBs, L.cdmOss = '骨盾(CDM)', '埋骨之所(CDM)'
         L.cdmFound, L.cdmMiss = '已监控', '缺失'
+        L.cdmUnproven = '（从未激活过）'
+        L.flashIdle = '未在提醒窗口'
+        -- 三条判据各有自己的红字（看字就能分辨是哪条在响）。语音不分条：
+        -- 中文一律 voice-cn.mp3。kindOrder 的顺序就是 /bsr test 1|2|3 的编号。
+        L.kinds = {
+            bsGone  = { text = '骨盾没了',     reason = '骨盾没了（掉了）' },
+            ossGone = { text = '骨盾层数不够', reason = '埋骨之所没了（层数不够）' },
+            warn    = { text = '骨盾快没了',   reason = '倒计时到点（提前预警）' },
+        }
+        L.kindOrder = { 'bsGone', 'ossGone', 'warn' }
+        L.voiceFile = 'voice-cn.mp3'
+        L.lastAlert = '上次提醒'
+        -- 天赋闸门（debug 用）。天赋 / 技能的名字运行时问客户端，这里不存名字；
+        -- 也不再另存一份 ID 表 —— 状态输出直接读 GATE_ROWS，天生与判定同源。
+        L.gateLabel = '天赋闸门'
+        L.gateYes, L.gateNo, L.gateUnknown = '已点', '未点', '读不到'
+        -- 登录后打到默认聊天框的核对表（见 PrintGateReport）。
+        L.reportName   = '骨盾提醒'
+        L.reportTitle  = '刷新骨盾天赋检测：'
+        L.reportAlways = '常开'
+        L.reportOn, L.reportOff = '启用', '禁用'
+        L.testHint = '用法：/bsr test 1|2|3（1=骨盾没了 2=骨盾层数不够 3=骨盾快没了）'
     else
-        L.soundLang = 'en'
-        L.alertText = 'Bone Shield!'
         L.setupText = 'Drag "Bone Shield" and "Ossuary" into the Cooldown Manager (CDM)'
+        L.setupNoBs = 'Bone Shield not found in the Cooldown Manager - please drag it in (CDM)'
+        L.setupNoOss = 'Ossuary not found in the Cooldown Manager: the countdown still works (optional)'
         L.tag = '|cff71d5ff[BoneShieldReminder]|r'
         L.on, L.off = 'on', 'off'
         L.enabled = 'addon'
         L.sound = 'voice'
         L.text = 'text'
+        L.flash = 'icon mask'
         L.langName = 'language'
-        L.sichuanOn, L.sichuanOff = 'Sichuan dialect', 'standard voice'
         L.langAuto, L.langCn, L.langEn = 'auto (client)', 'Chinese', 'English'
-        L.help = '/bsr test preview; /bsr dump list CDM auras; /bsr sound on|off voice; /bsr text on|off text; '
-            .. '/bsr lang auto|cn|en language; /bsr sichuan toggle Sichuan dialect; /bsr enable on|off master toggle'
+        L.help = '/bsr test [1|2|3] preview the three alerts; /bsr dump diagnostics; '
+            .. '/bsr sound on|off voice; /bsr text on|off text; /bsr flash on|off icon mask; '
+            .. '/bsr lang auto|cn|en language; /bsr enable on|off master toggle'
         L.bloodYes, L.bloodNo = 'Blood Death Knight', 'not Blood DK (addon idle)'
         L.cdmBs, L.cdmOss = 'Bone Shield (CDM)', 'Ossuary (CDM)'
         L.cdmFound, L.cdmMiss = 'tracked', 'missing'
+        L.cdmUnproven = ' (never lit)'
+        L.flashIdle = 'no warning window'
+        L.kinds = {
+            bsGone  = { text = 'Bone Shield down!',     reason = 'bone shield down' },
+            ossGone = { text = 'Not enough stacks!',    reason = 'ossuary gone (not enough stacks)' },
+            warn    = { text = 'Bone Shield expiring!', reason = 'early warning (timer)' },
+        }
+        L.kindOrder = { 'bsGone', 'ossGone', 'warn' }
+        L.voiceFile = 'voice-en.mp3'
+        L.lastAlert = 'last alert'
+        L.gateLabel = 'talent gates'
+        L.gateYes, L.gateNo, L.gateUnknown = 'yes', 'no', 'unknown'
+        L.reportName   = 'BoneShieldReminder'
+        L.reportTitle  = 'Bone Shield refresh talent check:'
+        L.reportAlways = 'always on'
+        L.reportOn, L.reportOff = 'enabled', 'disabled'
+        L.testHint = 'usage: /bsr test 1|2|3 (1=bone shield down 2=not enough stacks 3=expiring)'
+    end
+end
+
+-- 判据 → {text, reason}。kind 只有三种（L.kindOrder 里的那些）；
+-- 传了不认识的值就退到 warn，绝不让 nil 索引把插件打崩。
+local function KindOf(kind)
+    local set = L.kinds
+    if not set then return { text = '', reason = '?' } end
+    return set[kind] or set.warn
+end
+
+---------------------------------------------------------------- 天赋闸门核对表
+-- 登录后（以及换天赋 / 换专精 / 脱战补读）往默认聊天框打一张表，让玩家**自己核对**：
+-- 插件到底认到哪些"刷新骨盾"的技能、每个技能挂在哪条天赋上、那条天赋读到没读到。
+-- 这张表存在的意义是**自证** —— 天赋 ID 若写错，这里会一直显示"禁用"或"读不到"，
+-- 一眼就能看出来，不用去猜是不是插件坏了。
+--
+-- 三条规矩：
+--   1. 只有**真的读到过**（RefreshGates 跑完）才会走到这里。战斗中读不到就不打，
+--      免得打出一张全是"读不到"的表，反而让人以为插件出问题了。
+--   2. 内容没变不重复打：驱动循环 5 秒重读一次，不挡这一道会把聊天框刷满。
+--   3. 技能侧的状态 = GateOpen()，即"此刻算不算刷新源"。读不到天赋时它是 fail-open
+--      的 true，会如实显示成"启用" —— 那不是 bug，是当下真实生效的行为。
+local CLR_GREEN, CLR_RED   = '|cff1eff00', '|cffff2020'
+local CLR_YELLOW, CLR_BLUE = '|cffffd100', '|cff71d5ff'
+
+local gateReportSig   -- 上次打印时的签名；相同就不再刷屏
+
+local function SkillLabel(sid)
+    return GateOpen(sid)
+        and (CLR_GREEN .. L.reportOn .. '|r')
+        or  (CLR_RED .. L.reportOff .. '|r')
+end
+
+PrintGateReport = function()
+    local sig = {}
+    for i = 1, #GATE_ROWS do sig[i] = tostring(gateCache[GATE_ROWS[i].talent]) end
+    sig = table.concat(sig, ',')
+    if sig == gateReportSig then return end
+    gateReportSig = sig
+
+    print(CLR_GREEN .. L.reportName .. '|r ' .. L.reportTitle)
+
+    -- 没有前置天赋的：永远不会被闸门关掉，标"常开"
+    for i = 1, #UNGATED_SKILLS do
+        local id = UNGATED_SKILLS[i]
+        print(('  %s%s|r  %s%s|r'):format(CLR_YELLOW, SpellName(id),
+            CLR_BLUE, L.reportAlways))
+    end
+
+    -- 有前置天赋的：天赋一行，箭头后面是它管辖的技能（各带自己的状态）
+    for i = 1, #GATE_ROWS do
+        local row = GATE_ROWS[i]
+        local v = gateCache[row.talent]
+        local state
+        if v == nil then
+            state = CLR_BLUE .. L.gateUnknown .. '|r'   -- 读不到就说读不到，不编
+        elseif v then
+            state = CLR_GREEN .. L.reportOn .. '|r'
+        else
+            state = CLR_RED .. L.reportOff .. '|r'
+        end
+        local list = {}
+        for j = 1, #row.skills do
+            local sid = row.skills[j]
+            list[j] = ('%s%s|r %s'):format(CLR_YELLOW, SpellName(sid),
+                SkillLabel(sid))
+        end
+        print(('  %s%s|r %s -> %s'):format(CLR_YELLOW, SpellName(row.talent),
+            state, table.concat(list, ' / ')))
     end
 end
 
 ---------------------------------------------------------------- 设置
-local DB
+-- （DB 已在本地化那一段前向声明过：ApplyLang 要读 DB.lang。）
 local DEFAULTS = {
     enabled = true,
     sound   = true,
     text    = true,
+    flash   = true,    -- CDM 图标上的脉冲红蒙版
     lang    = 'auto',
-    sichuan = false,
 }
 
 ---------------------------------------------------------------- 工具
@@ -152,20 +456,84 @@ end
 
 local BS_ID_SET = { [BONE_SHIELD] = true }
 
-local function FrameIsSpell(f, ids)
-    if not f or not f.GetCooldownID then return false end
-    local ok, id = pcall(f.GetCooldownID, f)
-    if ok and id then return CooldownMatches(id, ids) end
-    return false
+-- 取条目 cooldownInfo 里的全部候选 ID，带角色标签返回 { {role, id}, ... }。两个用途：
+--   * 诊断输出（spell= / override= / tooltip= / linked=）—— 把"一个条目携带多个 ID"
+--     这件事直接摊开。埋骨之所就是这种条目：只打裸 ID 会让人误读成"两个条目"，
+--     进而以为要在两个 ID 之间做选择（实际是同一个条目的两个 ID，拖哪个都一样）。
+--   * want 传入关心的 id 集合时，只挑出命中的那几个。
+local function CooldownCandidates(cooldownID, want)
+    local get = C_CooldownViewer and C_CooldownViewer.GetCooldownViewerCooldownInfo
+    if not get or not cooldownID or IsSecret(cooldownID) then return {} end
+    local ok, info = pcall(get, cooldownID)
+    if not ok or type(info) ~= 'table' then return {} end
+    local out = {}
+    local function put(role, id)
+        if type(id) ~= 'number' or id <= 0 or IsSecret(id) then return end
+        if want and not want[id] then return end
+        out[#out + 1] = { role, id }
+    end
+    put('spell',   info.spellID)
+    put('override', info.overrideSpellID)
+    put('tooltip', info.overrideTooltipSpellID)
+    put('linked',  info.linkedSpellID)
+    if type(info.linkedSpellIDs) == 'table' then
+        for i = 1, #info.linkedSpellIDs do put('linked', info.linkedSpellIDs[i]) end
+    end
+    return out
 end
 
-local function FrameActive(f)
-    if f.IsActive then
-        local ok, a = pcall(f.IsActive, f)
-        if ok and a ~= nil and not IsSecret(a) and type(a) == 'boolean' then
-            return a
+local function JoinCandidates(list)
+    local parts = {}
+    for i = 1, #list do parts[i] = list[i][1] .. '=' .. list[i][2] end
+    return table.concat(parts, ' ')
+end
+
+local function FrameCdID(f)
+    if not f or not f.GetCooldownID then return nil end
+    local ok, id = pcall(f.GetCooldownID, f)
+    if ok and id and not IsSecret(id) then return id end
+    return nil
+end
+
+local function FrameIsSpell(f, ids)
+    local id = FrameCdID(f)
+    if not id then return false end
+    return CooldownMatches(id, ids)
+end
+
+-- isActive 是暴雪自己 ShouldBeShown 所看的标志，且是帧上的普通成员 —— 所以它既在
+-- "图标被设成不活跃也保持可见"时仍答得出来，也在受限战斗里仍然读到明文布尔
+-- （实测：两层骨盾时读到正确的 false）。因此它优先，且一旦读到真布尔就直接相信。
+--
+-- 形态不唯一（方法 IsActive() / 字段 IsActive / 字段 isActive，暴雪源码里是小写），
+-- 三个都问一遍，谁先给出真布尔就用谁；全都给不出才算"读不到"。
+local function AsBool(v)
+    if v == nil then return nil end
+    if IsSecret(v) then return nil end
+    if type(v) ~= 'boolean' then return nil end
+    return v
+end
+
+local function FrameFlag(f)
+    local v = f.IsActive
+    if type(v) == 'function' then
+        local ok, a = pcall(v, f)
+        if ok then
+            local b = AsBool(a)
+            if b ~= nil then return b end
         end
+    else
+        local b = AsBool(v)
+        if b ~= nil then return b end
     end
+    return AsBool(f.isActive)
+end
+
+-- 退路：图标有没有被画出来。额外排除被别家插件停在幕后当占位用的帧
+-- （换皮插件那种"不隐藏、只把 alpha 归零并挪到屏幕外"的做法）。
+local function FrameDrawn(f)
+    if not f then return false end
+    if f._isPlaceholderFrame then return false end
     local ok, shown = pcall(f.IsShown, f)
     if not ok or not shown then return false end
     local okA, alpha = pcall(f.GetAlpha, f)
@@ -174,9 +542,25 @@ local function FrameActive(f)
 end
 
 ---------------------------------------------------------------- CDM 帧池
--- CDM 的 buff 配置条目帧是常驻的（不随 buff 消失而释放，IsActive 才反映 buff 状态），
--- 所以帧列表为空 = 用户没把条目拖进 CDM。
+-- CDM 的 buff 配置条目帧是常驻的（不随 buff 消失而释放，isActive 才反映 buff 状态），
+-- 所以"帧列表为空"只说明没扫到 —— 是不是"没配置"，还要看这个空是不是持续的
+-- （见 ABSENT_GRACE / BsMissing / OssMissing）。
 local bsFrames, ossFrames = {}, {}
+
+-- 帧认证表：帧被"亲眼看到亮过"才记一笔。用途是挡诱饵 ——
+-- 别家换皮插件会把不用的 viewer 帧停在幕后常暗不亮，这种帧若被当成"骨盾不在场"，
+-- 就会变成一次凭空来的补盾提醒；亮过一次的帧才允许给出"不在场"。
+-- 注意：只加在"看图标画没画"这条退路上。isActive 路径读到真值就直接相信，不要求认证
+-- —— 在那边要求认证，正是"屏幕上看什么都对、插件却一直沉默"的来源。
+local bsProven  = setmetatable({}, { __mode = 'k' })
+local ossProven = setmetatable({}, { __mode = 'k' })
+
+local lastScan = 0          -- 上次扫描时间（用于节流补扫）
+local bsSeenAt  = GetTime() -- 最近一次真的扫到骨盾条目的时间
+local ossSeenAt = GetTime() -- 最近一次真的扫到埋骨之所条目的时间
+
+-- 蒙版函数前置声明（实现在界面区）
+local StopFlashOn, StopAllFlash
 
 local function AddFrame(list, f)
     for i = 1, #list do if list[i] == f then return end end
@@ -185,37 +569,98 @@ end
 
 -- 多源收集 viewer 的 item 帧（参考 ActionbarEnhanced/Manual.lua）：
 -- 1) itemFramePool:EnumerateActive —— 池化活动帧（含被隐藏的，最可靠）；
--- 2) GetItemFrames —— 布局子帧（仅可见帧）。
--- 注：item frame 实际挂在 itemContainerFrame 下，GetChildren 只能拿到 viewer 直接子帧，兜底无效，已移除。
+-- 2) GetChildren() 递归 —— 子帧无论显示与否都会被返回，唯一能在"buff 已消失"时
+--    仍然拿到帧的来源。这一条是踩坑换来的：CooldownViewerMixin:GetItemFrames()
+--    就是 GetLayoutChildren()，而 BaseLayoutMixin:AddLayoutChildren 只收 IsShown()
+--    的子帧；CDM 的 ShouldBeShown() 又恰好在光环不活跃时把图标 HIDE 掉 —— 两者相遇，
+--    那个帧就在你最需要它的一刻从列表里消失了。GetChildren 不看显示状态。
+--    （递归而不是只看直接子帧，是因为 item frame 可能挂在 itemContainerFrame 之下，
+--      层级随版本变；给个深度上限和节点预算就够稳。）
+-- 3) GetItemFrames —— 布局子帧（仅可见，兜底）。
+local MAX_SCAN_NODES = 400
+
+-- 把"可能返回表、也可能返回迭代器"的收集结果统一塞进 found
+local function AddAll(res, found, seen)
+    if not res then return end
+    local t = type(res)
+    if t == 'function' then                 -- 迭代器（EnumerateActive 那种）
+        for f in res do
+            if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
+        end
+    elseif t == 'table' then
+        for i = 1, #res do
+            local f = res[i]
+            if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
+        end
+    end
+end
+
+-- Frame:GetChildren() 返回的是多个值，不是表 —— 必须先打包，
+-- 否则 pcall 的第二个返回值只是第一个子帧，整个递归采集都是错的。
+local function PackChildren(f)
+    if not f or not f.GetChildren then return nil end
+    local vals = { pcall(f.GetChildren, f) }
+    if not vals[1] then return nil end
+    table.remove(vals, 1)
+    return vals
+end
+
+local function CollectFromChildren(f, found, seen, depth, budget)
+    if not f or depth > 3 then return end
+    local kids = PackChildren(f)
+    if not kids then return end
+    for i = 1, #kids do
+        local c = kids[i]
+        if c and not seen[c] then
+            seen[c] = true
+            budget.n = budget.n + 1
+            if budget.n > MAX_SCAN_NODES then return end
+            found[#found + 1] = c
+            CollectFromChildren(c, found, seen, depth + 1, budget)
+        end
+    end
+end
+
 local function CollectFrames(viewer, found, seen)
     if not viewer then return end
-    if viewer.itemFramePool and viewer.itemFramePool.EnumerateActive then
-        local ok, iter = pcall(viewer.itemFramePool.EnumerateActive, viewer.itemFramePool)
-        if ok and iter then
+    -- 1) 池化活动帧（EnumerateActive 返回迭代器）
+    local pool = viewer.itemFramePool
+    if pool and pool.EnumerateActive then
+        local ok, iter = pcall(pool.EnumerateActive, pool)
+        if ok and type(iter) == 'function' then
             for f in iter do
                 if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
             end
         end
     end
+    -- 2) GetChildren 递归
+    CollectFromChildren(viewer, found, seen, 1, { n = 0 })
+    -- 3) GetItemFrames（返回表或迭代器，两种都收）
     if viewer.GetItemFrames then
-        local ok, frames = pcall(viewer.GetItemFrames, viewer)
-        if ok and type(frames) == 'table' then
-            for i = 1, #frames do
-                local f = frames[i]
-                if f and not seen[f] then seen[f] = true; found[#found + 1] = f end
-            end
-        end
+        local ok, res = pcall(viewer.GetItemFrames, viewer)
+        if ok then AddAll(res, found, seen) end
     end
 end
 
--- 全量扫描 CDM 帧（周期调用 + 事件触发调用）
+-- 全量扫描 CDM 帧（周期调用 + 事件触发调用）。
+-- 只在"帧已不再属于这个法术"时移除，绝不清空重建 —— 重建会在 buff 消失的那一刻把帧
+-- 删掉，而那正是它唯一有话要说的时刻（列表一空，答案就变成"不知道"）。等价于
+-- "找到即保留"，只是每读一次都重新核对身份，因为池化帧会被回收给别的法术。
 local function ScanCdmFrames()
-    -- 先清理池化帧（池化复用的帧可能已换绑其他技能）
     for i = #bsFrames, 1, -1 do
-        if not FrameIsSpell(bsFrames[i], BS_ID_SET) then table.remove(bsFrames, i) end
+        local f = bsFrames[i]
+        if not FrameIsSpell(f, BS_ID_SET) then
+            table.remove(bsFrames, i)
+            bsProven[f] = nil
+            StopFlashOn(f)          -- 帧已换绑，别把蒙版留在它身上
+        end
     end
     for i = #ossFrames, 1, -1 do
-        if not FrameIsSpell(ossFrames[i], OSSUARY_ID_SET) then table.remove(ossFrames, i) end
+        local f = ossFrames[i]
+        if not FrameIsSpell(f, OSSUARY_ID_SET) then
+            table.remove(ossFrames, i)
+            ossProven[f] = nil
+        end
     end
 
     local all, seen = {}, {}
@@ -233,25 +678,65 @@ local function ScanCdmFrames()
             end
         end
     end
+
+    lastScan = GetTime()
+    if #bsFrames  > 0 then bsSeenAt  = lastScan end
+    if #ossFrames > 0 then ossSeenAt = lastScan end
 end
 
-local function CdmUp(list)
-    if #list == 0 then return false end
-    for i = 1, #list do
-        if FrameActive(list[i]) then return true end
+-- 三态读数：known = 有没有拿到可信答案，up = 在不在场。
+-- known == false 时 up 没有意义，调用方必须"不下结论"。
+local function CdmState(list, ids, proven)
+    local known, up = false, false
+    for i = #list, 1, -1 do
+        local f = list[i]
+        if not f or not FrameIsSpell(f, ids) then
+            table.remove(list, i)          -- 池化帧换绑了别的法术：忘掉它，别读
+            if f then proven[f] = nil; StopFlashOn(f) end
+        else
+            local flag = FrameFlag(f)
+            if flag ~= nil then            -- 读得到就相信，不要求认证
+                known = true
+                if flag then up = true; proven[f] = true end
+            elseif FrameDrawn(f) then      -- 读不到才退回"图标画没画"
+                proven[f] = true
+                known, up = true, true
+            elseif proven[f] then
+                known = true               -- 认证过的帧现在不亮 = 确实不在场
+            end
+            -- 既读不到又没认证过：什么都不知道（可能是常暗诱饵帧）
+        end
     end
-    return false
+    return known, up
 end
+
+-- 配置提示判据：条目"持续"扫不到才算没配置。
+-- 用"持续"而不是"这一拍扫不到"，是因为池化帧在 CDM 重建帧池时会瞬态消失 ——
+-- 把瞬态空列表当成"没配置"，提示就会一闪一闪。
+--
+-- ⚠️ 两条光环**分开判**（与移植来源的差异：那边是一条 ConfigMissing 把两条绑在一起）：
+-- 埋骨之所是被动天赋的效果，万一它在 CDM 里根本追踪不到，绑在一起就等于骨盾这一路
+-- （倒计时 + 掉盾提醒，本插件的主功能）整体停摆，屏幕上只剩一行消不掉的黄字。
+-- 拆开之后，缺哪条只停哪条。
+local function BsMissing()  return (GetTime() - bsSeenAt)  > ABSENT_GRACE end
+local function OssMissing() return (GetTime() - ossSeenAt) > ABSENT_GRACE end
 
 ---------------------------------------------------------------- 状态（提前声明供界面函数引用）
 local state = {
     bsUp = false,      -- 骨盾当前是否存在
     ossUp = false,     -- 埋骨之所当前是否存在
-    timerEnd = 0,      -- 25 秒倒计时结束时间
+    timerEnd = 0,      -- 倒计时结束时间（= 骨盾被观察到在场的时刻 + WARN_AFTER）
     alerted = false,   -- 当前窗口是否已经触发过提醒
     showingSetup = false,  -- 当前显示的是配置提示还是提醒
     hideAt = nil,      -- 提醒文字自动隐藏时间（由驱动循环检查）
     suppressAlertsUntil = nil, -- 施放刷新技能后的宽限期，避免 CDM 更新延迟导致误报
+    refreshUntil = nil, -- 持续型刷新技能（憎恶附肢）的窗口截止时刻：窗口内骨盾被反复刷新，
+                        -- 倒计时跟着一路推迟，而不是只在施放那一拍重置一次
+    lastAlertAt = nil, -- 上次"真的发声"的时刻。跨窗口有效 —— 不能被 ResetWindow /
+                        -- ClearWindow 清掉，否则去重就是摆设（去重要挡的正是"窗口刚被
+                        -- 清掉、下一条判据立刻又成立"这个情形）。
+    bsDownSince = nil, -- 骨盾"读到不在场"的起始时刻（DOWN_GRACE 去抖用）
+    ossDownSince = nil,-- 埋骨之所同上
 }
 
 ---------------------------------------------------------------- 提醒界面
@@ -285,58 +770,201 @@ local function PositionAlert()
     alertFrame:SetPoint('CENTER', UIParent, 'TOP', 0, -h / 3)
 end
 
-local function PlayVoice()
+-- 语音**不分判据**：中文一律 voice-cn.mp3、英文一律 voice-en.mp3。
+-- （移植来源那边中文三条分成 voice-cn-1/2/3，本插件刻意保持一条 —— 少三个语音文件。）
+-- kind 参数留着，是为了将来想分条时只改这一个函数。
+local function VoiceFile(kind)
+    return L.voiceFile
+end
+
+local function PlayVoice(kind)
     if not DB or not DB.sound then return end
-    local suffix = DB.sichuan and 'sichuan' or L.soundLang
-    local path = ('Interface\\AddOns\\%s\\Sounds\\voice-%s.mp3')
-        :format(ADDON_NAME, suffix)
+    local path = ('Interface\\AddOns\\%s\\Sounds\\%s'):format(ADDON_NAME, VoiceFile(kind))
     pcall(PlaySoundFile, path, 'Master')
 end
 
 local function HideText()
     state.showingSetup = false
+    state.setupText = nil
     state.hideAt = nil
     alertFrame:Hide()
-    alertFrame:SetScript('OnUpdate', nil)
 end
 
-local function ShowText()
+-- 红字文案按判据取（kind 决定写哪一句，见 L.kinds）
+local function ShowText(kind)
     if not DB.text then return end
     state.showingSetup = false
     state.hideAt = GetTime() + TEXT_DURATION
     PositionAlert()
-    alertText:SetText(L.alertText)
+    alertText:SetText(KindOf(kind).text)
     alertText:SetTextColor(1, 0.15, 0.15)
     alertText:SetAlpha(0.75)
     alertFrame:Show()
 end
 
--- 配置缺失提示（常驻，黄色，不闪烁；由驱动循环在非战斗时维持）
+-- 配置缺失提示（常驻，黄色，不闪烁；由驱动循环在非战斗时维持）。
+-- 文案分三种：两条都缺 / 只缺骨盾 / 只缺埋骨之所 —— 后者会说清"倒计时照常"，
+-- 免得玩家以为插件坏了。
+local function SetupText()
+    local noBs, noOss = BsMissing(), OssMissing()
+    if noBs and noOss then return L.setupText end
+    if noBs then return L.setupNoBs end
+    return L.setupNoOss
+end
+
 local function ShowSetupText()
     if not DB.text then return end
-    if state.showingSetup then return end   -- 已在显示，避免重复设置
-    if alertFrame:IsShown() then return end -- 提醒红字显示期间不抢占（其 showingSetup 必为 false）
+    -- 红字提醒正在显示时不抢占（其 showingSetup 必为 false）；黄字自己在显示时可以继续
+    if alertFrame:IsShown() and not state.showingSetup then return end
+    local txt = SetupText()
+    -- 文案没变就什么都不做（否则 0.5 秒一拍地重设字体颜色 = 白费）
+    if state.showingSetup and state.setupText == txt then return end
     state.showingSetup = true
+    state.setupText = txt
     state.hideAt = nil
     PositionAlert()
-    alertText:SetText(L.setupText)
+    alertText:SetText(txt)
     alertText:SetTextColor(1, 0.82, 0)
     alertText:SetAlpha(0.75)
     alertFrame:Show()
 end
 
+---------------------------------------------------------------- CDM 图标蒙版闪烁
+-- 提醒窗口打开时，在 CDM 里的骨盾图标上盖一层脉冲红蒙版。
+--
+-- 三条硬约束（移植来源用真机踩出来的结论，照抄）：
+--   1) 蒙版帧"永远 Show、只用 alpha 开关"。Hide() 一个 CDM 条目帧的子帧会让 CDM
+--      重排帧池 —— 结果就是蒙版自己把脚下的图标掀掉。
+--   2) 帧层级取图标自己那一层。暴雪把图标美术放在 ARTWORK 层、把层数挂在子帧
+--      Applications 上（子帧无显式层级 ⇒ 自动高一层），所以"盖住图标、不盖住数字"
+--      恰好就是图标自己的层级；再加偏移就会盖住层数。
+--   3) 池化帧会被回收给别的技能，回收时要停掉它身上的蒙版（见 ScanCdmFrames / CdmState）。
+local overlays = setmetatable({}, { __mode = 'k' })   -- 图标帧 -> 我们的蒙版帧
+
+local FLASH_PERIOD = 0.7                       -- 一次明暗周期（秒）
+local FLASH_MIN, FLASH_MAX = 0.10, 0.45        -- 蒙版不透明度下限 / 上限
+
+local function EnsureOverlay(f)
+    local ov = overlays[f]
+    if not ov or ov:GetParent() ~= f then
+        ov = CreateFrame('Frame', nil, f)
+        ov:EnableMouse(false)
+        ov.fill = ov:CreateTexture(nil, 'OVERLAY')
+        ov.fill:SetAllPoints()
+        ov.fill:SetColorTexture(1, 0.06, 0.06, 1)
+        overlays[f] = ov
+    end
+    ov:SetAllPoints(f)
+    local okL, lvl = pcall(f.GetFrameLevel, f)
+    if okL and type(lvl) == 'number' then ov:SetFrameLevel(lvl) end
+    ov:Show()
+    return ov
+end
+
+local function FlashPulse(self, elapsed)
+    self.__t = (self.__t or 0) + elapsed
+    local phase = (self.__t % FLASH_PERIOD) / FLASH_PERIOD
+    -- 余弦脉冲：0 -> 1 -> 0，比方波柔和，也不会在切换瞬间闪断
+    local k = 0.5 - 0.5 * math.cos(phase * 2 * math.pi)
+    self:SetAlpha(FLASH_MIN + (FLASH_MAX - FLASH_MIN) * k)
+end
+
+local function StartFlashOn(ov)
+    if not ov then return end
+    -- alpha 只在"没在闪"、或"被别的插件清成 0"时才拉回下限。
+    -- 不能每拍无条件重设：这一拍的 alpha 就是脉冲本身，重设会把波形打回最低点，
+    -- 闪起来是一顿一顿的。（FlashPulse 每帧都会重写 alpha，所以被清成 0 也能自愈。）
+    local okA, a = pcall(ov.GetAlpha, ov)
+    if not ov.__flashing or not okA or type(a) ~= 'number' or a < 0.01 then
+        ov:SetAlpha(FLASH_MIN)
+    end
+    -- 层级和可见性则是每拍都重设：别家换皮插件会把图标的孩子重排、或把我们藏起来
+    local okP, par = pcall(ov.GetParent, ov)
+    if okP and par then
+        local okL, lvl = pcall(par.GetFrameLevel, par)
+        if okL and type(lvl) == 'number' then pcall(ov.SetFrameLevel, ov, lvl) end
+    end
+    ov:Show()
+    if ov.__flashing then return end
+    ov.__flashing = true
+    ov.__t = 0
+    ov:SetScript('OnUpdate', FlashPulse)
+end
+
+StopFlashOn = function(f)
+    if not f then return end
+    local ov = overlays[f]
+    if not ov then return end
+    ov.__flashing = nil
+    ov:SetScript('OnUpdate', nil)
+    ov:SetAlpha(0)
+end
+
+-- 不带短路：只要有蒙版还开着就挨个关。移植来源在这上面栽过 ——
+-- "有没有在闪"的标志位会在某个池化帧消失的一拍变成 false，而某个蒙版仍在闪，
+-- 短路之后它就永远关不掉了。一共就一两个蒙版帧，全走一遍的开销可以忽略。
+StopAllFlash = function()
+    for f in pairs(overlays) do StopFlashOn(f) end
+end
+
+local flashWanted = false
+
+-- 与 0.5 秒的 CDM 扫描同拍协调：只在"真的被画出来的骨盾图标"上挂蒙版。
+local function UpdateFlash()
+    if not flashWanted or not DB or not DB.flash then
+        StopAllFlash()
+        return
+    end
+    if #bsFrames == 0 and (GetTime() - lastScan) > 1 then
+        ScanCdmFrames()      -- 提醒窗口里骨盾条目还没扫到，节流补扫一次
+    end
+    for i = 1, #bsFrames do
+        local f = bsFrames[i]
+        if FrameDrawn(f) then
+            StartFlashOn(EnsureOverlay(f))
+        else
+            StopFlashOn(f)
+        end
+    end
+end
+
+local function SetFlash(on)
+    flashWanted = on and true or false
+    UpdateFlash()
+end
+
 ---------------------------------------------------------------- 状态机
-local function TriggerAlert()
+-- kind: 'bsGone' = 骨盾没了 / 'ossGone' = 骨盾层数不够 / 'warn' = 骨盾快没了（倒计时到点）。
+-- 三个 kind 各自带红字文案（L.kinds），调用点见下面三处 TriggerAlert。
+local function TriggerAlert(kind)
     if state.alerted then return end
     if state.suppressAlertsUntil and GetTime() < state.suppressAlertsUntil then return end
+    local now = GetTime()
+    -- 刚响过：这次是同一个窗口里另一条判据紧接着成立。半秒内连播两句话纯属噪音，
+    -- 所以只吞声音；**文字要换成新判据那一句**（"快没了" → "没了" 是升级信息），
+    -- 蒙版也一样 —— 走到这里之前，掉盾那条路已经 ClearWindow() 把红字和蒙版撤掉了；
+    -- 不补的话，玩家刚听到一声"骨盾没了"，字和蒙版却同时消失了。
+    -- 另外要把窗口标记成"已提醒"：否则下一拍这条判据又会来一次，变成 2 秒后补一枪。
+    if state.lastAlertAt and now - state.lastAlertAt < ALERT_GAP then
+        state.alerted = true
+        ShowText(kind)
+        SetFlash(true)
+        return
+    end
     state.alerted = true
-    ShowText()
-    PlayVoice()
+    state.lastAlertAt = now
+    state.lastAlertKind = kind        -- 诊断用：哪一类判据真的发了声
+    ShowText(kind)
+    PlayVoice(kind)
+    -- 蒙版跟着窗口走，而不是跟着那 3 秒文字走：文字收了图标还在闪，直到补盾为止
+    SetFlash(true)
 end
 
 local function ResetWindow()
     state.timerEnd = GetTime() + WARN_AFTER
     state.alerted = false
+    state.bsDownSince = nil
+    SetFlash(false)
 end
 
 local function ClearWindow()
@@ -344,54 +972,91 @@ local function ClearWindow()
     state.ossUp = false
     state.timerEnd = 0
     state.alerted = false
+    state.refreshUntil = nil   -- 骨盾已经没了，持续刷新窗口随之作废
+    state.bsDownSince, state.ossDownSince = nil, nil
+    SetFlash(false)
     HideText()
 end
 
--- 由 CDM 帧状态变化驱动
+-- 由 CDM 帧状态变化驱动。两条光环各自独立的一段，缺一条不影响另一条。
 local function UpdateCdmState()
-    if not IsBlood() then HideText() return end
+    if not IsBlood() then HideText() SetFlash(false) return end
 
-    -- CDM 缺少骨盾/埋骨之所任一条目（帧为空=未配置）：
-    -- 重置状态，但不打断正在显示的提醒文字（否则 0.5 秒一拍反复掐掉红字 = 疯狂闪烁）
-    if #bsFrames == 0 or #ossFrames == 0 then
-        state.bsUp, state.ossUp = false, false
-        state.timerEnd, state.alerted = 0, false
-        if not (alertFrame:IsShown() and not state.showingSetup) then
-            HideText()
+    local now = GetTime()
+    -- 条目"持续"扫不到 = 真的没配置 → 只把缺的那一条停掉（见 BsMissing / OssMissing）
+    local bsGone, ossGone = BsMissing(), OssMissing()
+
+    if bsGone then
+        state.bsUp, state.timerEnd, state.alerted = false, 0, false
+        state.bsDownSince, state.refreshUntil = nil, nil
+        SetFlash(false)
+    end
+    if ossGone then
+        state.ossUp, state.ossDownSince = false, nil
+    end
+    -- 两条都缺：配置提示那一头会接手，这里不必再往下跑
+    if bsGone and ossGone then return end
+
+    -- 条目都在：若配置提示在显示则撤下（不打断正常提醒文字）
+    if state.showingSetup and not bsGone and not ossGone then HideText() end
+
+    -- ---- 骨盾 ----
+    if not bsGone then
+        local bsKnown, bsUp = CdmState(bsFrames, BS_ID_SET, bsProven)
+        if not bsKnown then
+            -- 读不到：不下结论。不产生"掉了"事件，也不清掉既有状态；倒计时照走
+            -- —— 它本来就是我们唯一能依赖的东西。
+        elseif bsUp then
+            state.bsDownSince = nil
+            if not state.bsUp then
+                state.bsUp = true
+                ResetWindow()
+            end
+        elseif state.bsUp then
+            -- 读到不在场，但要连续成立 DOWN_GRACE 才认：CDM 重建帧池时，池化帧会短暂读到
+            -- 不活跃，拿那一拍当"骨盾没了"，就会在战斗中凭空喊一次补盾。
+            -- 刚施放过刷新技能时同理 —— CDM 帧的更新通常晚于施法成功事件，那一拍的
+            -- "不在场"同样不算数（否则会把刚点开的倒计时整段掐掉）。
+            if state.suppressAlertsUntil and now < state.suppressAlertsUntil then
+                state.bsDownSince = nil
+            else
+                state.bsDownSince = state.bsDownSince or now
+                if now - state.bsDownSince >= DOWN_GRACE then
+                    -- 骨盾消失：战斗中（被消耗/被驱散/手动点掉）立即提醒补盾；
+                    -- 非战斗中静默（脱战前后掉盾属常态，不打扰）
+                    local inCombat = InCombatLockdown()
+                    ClearWindow()   -- 先清理（alerted 复位），保证此次提醒能触发
+                    if inCombat then TriggerAlert('bsGone') end
+                    return
+                end
+            end
         end
-        return
     end
 
-    -- CDM 条目存在：若配置提示在显示则撤下（不打断正常提醒文字）
-    if state.showingSetup then HideText() end
-
-    local bsUp = CdmUp(bsFrames)
-    local ossUp = CdmUp(ossFrames)
-
-    if bsUp and not state.bsUp then
-        state.bsUp = true
-        ResetWindow()
-    elseif not bsUp and state.bsUp then
-        -- 骨盾消失：战斗中（被消耗/被驱散/手动点掉）立即提醒补盾；
-        -- 非战斗中静默（脱战前后掉盾属常态，不打扰）
-        local inCombat = InCombatLockdown()
-        ClearWindow()   -- 先清理（alerted 复位），保证此次提醒能触发
-        if inCombat then TriggerAlert() end
-        return
-    end
-
-    if ossUp and not state.ossUp then
-        state.ossUp = true
-    elseif not ossUp and state.ossUp then
-        state.ossUp = false
-        -- 埋骨之所消失且骨盾仍在：触发提醒
-        if state.bsUp then TriggerAlert() end
+    -- ---- 埋骨之所 ----
+    if not ossGone then
+        local ossKnown, ossUp = CdmState(ossFrames, OSSUARY_ID_SET, ossProven)
+        if not ossKnown then
+            -- 同样不下结论。一个读不到的答案不是一次"掉层"：既不响，也不忘掉自己
+            -- 上一拍站在哪一边 —— 这样一次瞬时盲区既造不出假事件，也吞不掉真事件。
+        elseif ossUp then
+            state.ossDownSince = nil
+            state.ossUp = true
+        elseif state.ossUp then
+            state.ossDownSince = state.ossDownSince or now
+            if now - state.ossDownSince >= DOWN_GRACE then
+                state.ossUp = false
+                -- 埋骨之所消失且骨盾仍在：触发提醒（骨盾在 = 只是层数掉到 5 层以下）
+                if state.bsUp then TriggerAlert('ossGone') end
+            end
+        end
     end
 end
 
 ---------------------------------------------------------------- 驱动循环（OnUpdate，血 DK 时启用）
 -- 不依赖 C_Timer：血 DK 注册 OnUpdate（0.5 秒节流），非血 DK 注销。
--- 每次节流周期：检查倒计时 / 提醒文字超时 / 扫描 CDM / 更新状态 / 非战斗时补配置提示。
+-- 每次节流周期：检查倒计时 / 提醒文字超时 / 扫描 CDM / 更新状态 / 协调图标蒙版 /
+-- 非战斗时补配置提示。
 local driver = CreateFrame('Frame')
 driver:Hide()
 local lastPulse = 0
@@ -402,11 +1067,28 @@ driver:SetScript('OnUpdate', function()
     if now - lastPulse < 0.5 then return end
     lastPulse = now
 
-    if not IsBlood() then return end
+    if not IsBlood() then SetFlash(false) return end
 
-    -- 1. 25 秒倒计时到点：触发提醒
+    -- 0a. 天赋闸门缓存：只在非战斗时读（天赋不能在战斗中改，5 秒一次绰绰有余），
+    --     战斗中一律用缓存值 —— 见 GATES 那段的说明。
+    if not InCombatLockdown() and (not gateCacheAt or now - gateCacheAt >= 5) then
+        RefreshGates()
+    end
+
+    -- 0. 持续型刷新窗口（目前只有憎恶附肢）：窗口内每秒都在拉怪 → 骨盾被一次次刷新，
+    --    倒计时得跟着一路推迟，而不是只在施放那一拍重置一次。窗口长度由
+    --    REFRESH_IDS 里那个技能自己的持续时间决定，这里只负责"窗口没走完就不许到点"。
+    if state.refreshUntil then
+        if now < state.refreshUntil then
+            if state.bsUp then state.timerEnd = now + WARN_AFTER end
+        else
+            state.refreshUntil = nil
+        end
+    end
+
+    -- 1. 倒计时到点（玩家视角约剩 5 秒）：触发提醒
     if state.bsUp and state.timerEnd > 0 and now >= state.timerEnd then
-        TriggerAlert()
+        TriggerAlert('warn')
     end
 
     -- 2. 提醒文字超时自动隐藏（3 秒）
@@ -419,11 +1101,16 @@ driver:SetScript('OnUpdate', function()
     ScanCdmFrames()
     UpdateCdmState()
 
-    -- 4. 非战斗中：CDM 未配置则常驻提示；战斗中静默
+    -- 4. 蒙版与扫描同拍协调（图标可能在这一拍才被画出来 / 才消失）
+    UpdateFlash()
+
+    -- 5. 非战斗中：CDM 持续未配置则常驻提示；战斗中静默
     if InCombatLockdown() then
         if state.showingSetup then HideText() end
-    elseif #bsFrames == 0 or #ossFrames == 0 then
+    elseif BsMissing() or OssMissing() then
         ShowSetupText()
+    elseif state.showingSetup then
+        HideText()          -- 配置补上了，把黄字撤掉
     end
 end)
 
@@ -443,6 +1130,16 @@ local function RegisterEvents()
     evt:RegisterEvent('PLAYER_ENTERING_WORLD')
     evt:RegisterEvent('PLAYER_SPECIALIZATION_CHANGED')
     evt:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED', 'player')
+    -- 天赋 / 法术书变更、脱战：都要重读闸门缓存。
+    -- ⚠️ 12.x 里给 RegisterEvent 喂一个本客户端不认识的事件名会**直接抛错**，
+    --    所以这四条一律 pcall 注册 —— 少一条也不致命（驱动循环每 5 秒还有兜底）。
+    local more = {
+        'PLAYER_TALENT_UPDATE',   -- 换天赋
+        'TRAIT_CONFIG_UPDATED',   -- 换天赋配置（9.0 起）
+        'SPELLS_CHANGED',         -- 法术书变了（登录、学技能都会发）
+        'PLAYER_REGEN_ENABLED',   -- 脱战：战斗中登录时缓存是空的，这一刻立刻补读
+    }
+    for i = 1, #more do pcall(evt.RegisterEvent, evt, more[i]) end
 end
 
 evt:RegisterEvent('ADDON_LOADED')
@@ -456,9 +1153,13 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
         DB = BoneShieldReminderDB
         ApplyLang()
 
-        -- 非死亡骑士职业：插件完全不启用，不注册任何事件
+        -- 非死亡骑士职业：插件完全不启用，不注册任何事件。
+        -- ⚠️ 必须判 `cls` 本身：UnitClass 在极早期可能返回 nil，而 nil ~= 'DEATHKNIGHT'
+        --    为真 —— 那样就会在这里 return，RegisterEvents() 永不执行，插件在整局游戏里
+        --    静默死亡（既不报错也不提醒，玩家只会觉得"这插件没反应"）。
+        --    取不到职业时 fail-open 到注册，真正的职业判定交给 IsBlood() 兜底。
         local ok, _, cls = pcall(UnitClass, 'player')
-        if ok and cls ~= 'DEATHKNIGHT' then return end
+        if ok and cls and cls ~= 'DEATHKNIGHT' then return end
 
         RegisterEvents()
         return
@@ -467,15 +1168,37 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
     if not DB then return end
 
     if event == 'PLAYER_ENTERING_WORLD' then
+        -- 重新计时：换地图/进本时 CDM 可能要重建帧池，别让上一条目的"最近扫到时间"
+        -- 直接过期，否则刚进本就弹一次"未配置"的提示
+        bsSeenAt, ossSeenAt = GetTime(), GetTime()
+        -- 登录就读天赋。⚠️ 若此刻正处于战斗（掉线重连 / 副本内重新载入），
+        -- InCombatLockdown 会让这次读取原地放弃、缓存保持全空 —— 脱战那一瞬
+        -- （PLAYER_REGEN_ENABLED）会立刻补读，不会一直空着。
+        RefreshGates()
         StartDriver()
         ScanCdmFrames()
         UpdateCdmState()
         return
     end
 
+    -- 脱战：登录时若正处在战斗中，上面那次读取是被挡掉的（缓存全空 → 闸门只能
+    -- fail-open，那一场战斗里可能漏报预警）。这里立刻补读，不用等驱动循环的 5 秒兜底。
+    if event == 'PLAYER_REGEN_ENABLED' then
+        RefreshGates()
+        return
+    end
+
+    -- 天赋/法术书变了：重读闸门缓存。RefreshGates 内部自会判断战斗状态。
+    if event == 'PLAYER_TALENT_UPDATE' or event == 'TRAIT_CONFIG_UPDATED'
+        or event == 'SPELLS_CHANGED' then
+        RefreshGates()
+        return
+    end
+
     if event == 'PLAYER_SPECIALIZATION_CHANGED' then
         if arg1 and arg1 ~= 'player' then return end
         if not IsBlood() then ClearWindow() HideText() end
+        RefreshGates()
         StartDriver()
         ScanCdmFrames()
         UpdateCdmState()
@@ -484,12 +1207,18 @@ evt:SetScript('OnEvent', function(_, event, arg1, _, spellID)
 
     if event == 'UNIT_SPELLCAST_SUCCEEDED' then
         if IsSecret(spellID) then return end
-        if REFRESH_IDS[spellID] and IsBlood() then
+        local win = REFRESH_IDS[spellID]
+        -- GateOpen：这个技能此刻算不算刷新源（取决于前置天赋有没有点）。
+        -- 没点对应天赋却当成刷新 → 倒计时被无谓重置 → 该提醒时不提醒，所以必须问。
+        if win and IsBlood() and GateOpen(spellID) then
             HideText()                -- 立即隐藏文字
             state.bsUp = true         -- 施放刷新技能即视为骨盾存在
-            ResetWindow()             -- 启用/重置 25 秒倒计时
-            -- CDM 帧更新通常晚于施法成功事件；宽限 0.8 秒，防止下一拍扫描把瞬态空窗误判为骨盾消失
+            ResetWindow()             -- 启用/重置倒计时
+            -- CDM 帧更新通常晚于施法成功事件；宽限 0.8 秒，防止下一拍扫描把瞬态空窗
+            -- 误判为骨盾消失（0.8s 宽限 + 1.0s 去抖，实机约 1.8 秒余量）
             state.suppressAlertsUntil = GetTime() + 0.8
+            -- 持续型（win > 0，目前只有憎恶附肢）：记下窗口，之后由驱动每拍推迟倒计时
+            state.refreshUntil = (win > 0) and (GetTime() + win) or nil
         end
         return
     end
@@ -506,73 +1235,45 @@ end
 ---------------------------------------------------------------- 诊断：枚举 CDM 全部光环（名字 - ID）
 -- 参考 ActionbarEnhanced/Manual.lua：itemFramePool:EnumerateActive() 优先，
 -- 无则兜底 GetItemFrames()；cooldownID 直读 frame 字段再兜底 GetCooldownID()。
+--
+-- 输出粒度是**一个条目一行**，条目携带的全部候选 ID 打在同一行里（cdID 相同的帧只打
+-- 一次）。"一个 ID 一行"的写法会让一条携带 spell+linked 的条目看起来像两条独立条目
+-- —— 埋骨之所就被误读成"219786 / 219788 两条，得挑对的那条"。
 local function DumpCdmAuras()
     print(L.tag, 'CDM auras:')
-    local seen, count = {}, 0
+    local dumped, count = {}, 0
     for v = 1, #ALL_VIEWERS do
         local viewer = _G[ALL_VIEWERS[v]]
         if viewer then
-            -- 收集活动帧
-            local frames
-            if viewer.itemFramePool and viewer.itemFramePool.EnumerateActive then
-                local ok, iter = pcall(viewer.itemFramePool.EnumerateActive, viewer.itemFramePool)
-                if ok and iter then
-                    frames = {}
-                    for f in iter do frames[#frames + 1] = f end
+            local frames = {}
+            CollectFrames(viewer, frames, {})
+            local tag = ALL_VIEWERS[v]:gsub('CooldownViewer', '')
+            for i = 1, #frames do
+                local f = frames[i]
+                local cdID = FrameCdID(f)
+                if not cdID then
+                    cdID = f.cooldownID or (f.cooldownInfo and f.cooldownInfo.cooldownID)
+                    if IsSecret(cdID) then cdID = nil end
                 end
-            end
-            if not frames and viewer.GetItemFrames then
-                local ok, fr = pcall(viewer.GetItemFrames, viewer)
-                if ok and type(fr) == 'table' then frames = fr end
-            end
-
-            if frames then
-                for i = 1, #frames do
-                    local f = frames[i]
-                    local cdID = f.cooldownID or (f.cooldownInfo and f.cooldownInfo.cooldownID)
-                    if not cdID and f.GetCooldownID then
-                        local ok, id = pcall(f.GetCooldownID, f)
-                        if ok then cdID = id end
-                    end
-                    if cdID and not IsSecret(cdID)
-                        and C_CooldownViewer and C_CooldownViewer.GetCooldownViewerCooldownInfo then
-                        local ok, info = pcall(C_CooldownViewer.GetCooldownViewerCooldownInfo, cdID)
-                        if ok and info then
-                            -- 收集全部候选 ID（spellID/override/tooltip/linked）
-                            local ids = {}
-                            local function add(id)
-                                if id and id > 0 and not IsSecret(id) and not seen[id] then
-                                    seen[id] = true
-                                    ids[#ids + 1] = id
-                                end
-                            end
-                            add(info.spellID)
-                            add(info.overrideSpellID)
-                            add(info.overrideTooltipSpellID)
-                            add(info.linkedSpellID)
-                            if type(info.linkedSpellIDs) == 'table' then
-                                for _, id in ipairs(info.linkedSpellIDs) do add(id) end
-                            end
-
-                            for j = 1, #ids do
-                                local id = ids[j]
-                                if not seen['__dumped' .. id] then
-                                    seen['__dumped' .. id] = true
-                                    count = count + 1
-                                    local name = '?'
-                                    if C_Spell and C_Spell.GetSpellInfo then
-                                        local okN, si = pcall(C_Spell.GetSpellInfo, id)
-                                        if okN and si and si.name then name = si.name end
-                                    end
-                                    -- 标注插件关心的两个光环
-                                    local mark = ''
-                                    if id == BONE_SHIELD then mark = '  <- BONE_SHIELD' end
-                                    if OSSUARY_ID_SET[id] then mark = '  <- OSSUARY' end
-                                    print(('  [%s] %s - %d%s'):format(
-                                        ALL_VIEWERS[v]:gsub('CooldownViewer', ''), name, id, mark))
-                                end
-                            end
+                if cdID and not dumped[cdID] then
+                    dumped[cdID] = true
+                    local cands = CooldownCandidates(cdID)
+                    if #cands > 0 then
+                        count = count + 1
+                        local name = '?'
+                        if C_Spell and C_Spell.GetSpellInfo then
+                            local okN, si = pcall(C_Spell.GetSpellInfo, cands[1][2])
+                            if okN and si and si.name then name = si.name end
                         end
+                        -- 标注插件关心的两个光环
+                        local mark = ''
+                        for k = 1, #cands do
+                            local id = cands[k][2]
+                            if id == BONE_SHIELD then mark = '  <- BONE_SHIELD'
+                            elseif OSSUARY_ID_SET[id] then mark = '  <- OSSUARY' end
+                        end
+                        print(('  [%s] cdID=%d %s  (%s)%s'):format(
+                            tag, cdID, name, JoinCandidates(cands), mark))
                     end
                 end
             end
@@ -583,29 +1284,117 @@ local function DumpCdmAuras()
     end
 end
 
+---------------------------------------------------------------- 诊断：本插件关心的两个条目的读数
+-- 把三态读数的每一层都摊开，用来回答"到底是配置错了、还是读不到"：
+--   frames  —— 扫到几个帧
+--   cdID    —— 帧对应的 CDM 冷却 ID，可与上面那张表交叉对照
+--   ids     —— 该帧命中了关心的哪些 ID，带角色标签。埋骨之所那条会同时列出 spell= 和
+--              linked=，一眼看出它是"一个条目的两个 ID"，不是要在两个 ID 之间二选一
+--   isActive—— isActive 能否读到明文布尔（unreadable = 读不到）
+--   proven  —— 有没有被亲眼看到亮过
+--   drawn   —— 图标此刻是否被画出来。proven=no 且 drawn=no = 拖进 CDM 了但从未亮过，
+--              这条条目不会给插件任何信号（提醒静默失效），该去检查拖的是不是想要的增益
+local function FrameMatchedIDs(f, idSet)
+    local s = JoinCandidates(CooldownCandidates(FrameCdID(f), idSet))
+    return s ~= '' and s or '?'
+end
+
+local function DumpTracked()
+    print(L.tag, 'tracked entries:')
+    local function line(label, list, idSet, proven)
+        local n = 0
+        for i = 1, #list do if proven[list[i]] then n = n + 1 end end
+        print(('  %s: frames=%d proven=%d'):format(label, #list, n))
+        for i = 1, #list do
+            local f = list[i]
+            local flag = FrameFlag(f)
+            local cdID = FrameCdID(f)
+            print(('    [%d] cdID=%s ids=%s isActive=%s proven=%s drawn=%s'):format(
+                i,
+                cdID and tostring(cdID) or '?',
+                FrameMatchedIDs(f, idSet),
+                flag == nil and 'unreadable' or tostring(flag),
+                proven[f] and 'yes' or 'no',
+                FrameDrawn(f) and 'yes' or 'no'))
+        end
+    end
+    line(L.cdmBs,  bsFrames,  BS_ID_SET,      bsProven)
+    line(L.cdmOss, ossFrames, OSSUARY_ID_SET, ossProven)
+    print('  (proven=no & drawn=no = that entry has never lit - it will report nothing; check the CDM entry)')
+end
+
+-- 条目描述：扫到几个帧，其中几个被亲眼看到亮过
+local function TrackDesc(list, proven)
+    if #list == 0 then return L.cdmMiss end
+    local n = 0
+    for i = 1, #list do if proven[list[i]] then n = n + 1 end end
+    local s = L.cdmFound .. ' x' .. #list
+    if n == 0 then s = s .. L.cdmUnproven end
+    return s
+end
+
 local function PrintStatus()
     print(L.tag, ('%s | Interface %d'):format(ADDON_NAME, select(4, GetBuildInfo()) or 0))
     print(('  %s: %s | %s: %s | %s: %s | %s: %s | %s: %s'):format(
         L.enabled, DB.enabled and L.on or L.off,
         L.sound, DB.sound and L.on or L.off,
         L.text, DB.text and L.on or L.off,
-        L.langName, LangName(),
-        DB.sichuan and L.sichuanOn or L.sichuanOff))
+        L.flash, DB.flash and L.on or L.off,
+        L.langName, LangName()))
     print('  ' .. (IsBlood() and L.bloodYes or L.bloodNo))
     print(('  %s: %s | %s: %s'):format(
-        L.cdmBs, #bsFrames > 0 and (L.cdmFound .. ' x' .. #bsFrames) or L.cdmMiss,
-        L.cdmOss, #ossFrames > 0 and (L.cdmFound .. ' x' .. #ossFrames) or L.cdmMiss))
+        L.cdmBs, TrackDesc(bsFrames, bsProven),
+        L.cdmOss, TrackDesc(ossFrames, ossProven)))
+    local mask = flashWanted and (DB.flash and L.on or L.off) or L.flashIdle
+    -- 持续型刷新窗口（憎恶附肢）还开着的话，倒计时是被每拍往后推的，
+    -- 单独标出来，免得看到 "timer: 24s left" 不动而以为是卡住了
+    if state.refreshUntil and GetTime() < state.refreshUntil then
+        print(('  refresh window: %.1fs left (timer held)'):format(state.refreshUntil - GetTime()))
+    end
     if state.bsUp and state.timerEnd > 0 then
-        print(('  timer: %.1fs left'):format(math.max(state.timerEnd - GetTime(), 0)))
+        print(('  timer: %.1fs left | %s: %s'):format(
+            math.max(state.timerEnd - GetTime(), 0), L.flash, mask))
     else
-        print('  timer: idle')
+        print(('  timer: idle | %s: %s'):format(L.flash, mask))
+    end
+    -- 上次提醒是哪一类：听声音之外，这里也能回头看（排查误报时最想知道的一条）
+    if state.lastAlertKind then
+        print(('  %s: %s (%.0fs ago)'):format(L.lastAlert,
+            KindOf(state.lastAlertKind).reason,
+            math.max(GetTime() - (state.lastAlertAt or GetTime()), 0)))
+    end
+    -- 天赋闸门：哪些"刷新技能"此刻真的算刷新源。
+    -- **这里也是验 ID 的地方** —— 明明点了天赋却显示"未点"或"读不到"，
+    -- 就是 GATES 里的 ID 写错了、或者该换一条检测 API。
+    for i = 1, #GATE_ROWS do
+        local row = GATE_ROWS[i]
+        local v = gateCache[row.talent]
+        local s = (v == true and L.gateYes) or (v == false and L.gateNo) or L.gateUnknown
+        local list = {}
+        for j = 1, #row.skills do list[j] = SpellName(row.skills[j]) end
+        print(('  %s %s %d: %s -> %s'):format(L.gateLabel, SpellName(row.talent),
+            row.talent, s, table.concat(list, ' / ')))
     end
     print('  ' .. L.help)
 end
 
-local function Test()
-    ShowText()
-    PlayVoice()
+-- /bsr test [1|2|3]：1 = 骨盾没了（默认）、2 = 骨盾层数不够、3 = 骨盾快没了（提前预警）。
+local function Test(arg)
+    local kind = (arg == '2' and 'ossGone') or (arg == '3' and 'warn') or 'bsGone'
+    local idx = 1
+    for i = 1, #L.kindOrder do if L.kindOrder[i] == kind then idx = i end end
+    print(L.tag, ('alert %d/3: %s'):format(idx, KindOf(kind).text))
+    print(L.tag, '  ' .. L.testHint)
+    ShowText(kind)
+    PlayVoice(kind)
+    -- 顺带预览图标蒙版：挂到 CDM 里的骨盾图标上闪 3 秒。
+    -- 已经处在真实提醒窗口里就不动它（否则会把正在闪的蒙版提前收掉）。
+    if not flashWanted then
+        SetFlash(true)
+        C_Timer.After(3, function()
+            if not state.alerted then SetFlash(false) end
+        end)
+    end
     -- 自检：帧显示状态 + FontString 实际渲染宽度（=0 说明字形没画出来）+ 字体路径
     local okF, file = pcall(alertText.GetFont, alertText)
     print(L.tag, ('test: shown=%s text=%q strW=%.0f frameW=%.0f alpha=%.2f'):format(
@@ -615,6 +1404,12 @@ local function Test()
         alertFrame:GetWidth() or -1,
         alertText:GetAlpha() or -1))
     print(L.tag, ('  font=%s flags-not-checked'):format(tostring(okF and file or 'nil')))
+    local drawn = 0
+    for i = 1, #bsFrames do
+        if FrameDrawn(bsFrames[i]) then drawn = drawn + 1 end
+    end
+    print(L.tag, ('  mask: %s | BS frames=%d drawn=%d'):format(
+        flashWanted and L.on or L.off, #bsFrames, drawn))
 end
 
 SLASH_BONESHIELDREMINDER1 = '/bsr'
@@ -622,12 +1417,17 @@ function SlashCmdList.BONESHIELDREMINDER(msg)
     if not DB then return end
     msg = (msg or ''):lower():gsub('%s+', ' '):gsub('^%s+', ''):gsub('%s+$', '')
 
+    local testArg = msg:match('^test%s+([123])$') or msg:match('^测试%s+([123])$')
+
     if msg == '' or msg == 'help' or msg == '状态' then
         PrintStatus()
+    elseif testArg then
+        Test(testArg)
+    elseif msg == 'test' or msg == '测试' then
+        Test(nil)
     elseif msg == 'dump' or msg == '枚举' then
         DumpCdmAuras()
-    elseif msg == 'test' or msg == '测试' then
-        Test()
+        DumpTracked()
     elseif msg == 'sound on' or msg == '语音开' then
         DB.sound = true; print(L.tag, L.sound .. ': ' .. L.on)
     elseif msg == 'sound off' or msg == '语音关' then
@@ -636,17 +1436,19 @@ function SlashCmdList.BONESHIELDREMINDER(msg)
         DB.text = true; print(L.tag, L.text .. ': ' .. L.on)
     elseif msg == 'text off' or msg == '文字关' then
         DB.text = false; HideText(); print(L.tag, L.text .. ': ' .. L.off)
+    elseif msg == 'flash on' or msg == '蒙版开' then
+        DB.flash = true; print(L.tag, L.flash .. ': ' .. L.on)
+    elseif msg == 'flash off' or msg == '蒙版关' then
+        DB.flash = false; SetFlash(false); print(L.tag, L.flash .. ': ' .. L.off)
     elseif msg == 'lang auto' or msg == 'lang cn' or msg == 'lang en' then
         DB.lang = msg:match('(%a+)%s*$')
         ApplyLang()
         print(L.tag, L.langName .. ': ' .. LangName())
-    elseif msg == 'sichuan' or msg == '四川话' then
-        DB.sichuan = not DB.sichuan
-        print(L.tag, L.sound .. ': ' .. (DB.sichuan and L.sichuanOn or L.sichuanOff))
     elseif msg == 'enable on' or msg == '启用' then
         DB.enabled = true; StartDriver(); print(L.tag, L.enabled .. ': ' .. L.on)
     elseif msg == 'enable off' or msg == '禁用' then
-        DB.enabled = false; driver:Hide(); ClearWindow(); HideText(); print(L.tag, L.enabled .. ': ' .. L.off)
+        DB.enabled = false; driver:Hide(); ClearWindow(); HideText()
+        print(L.tag, L.enabled .. ': ' .. L.off)
     else
         print(L.tag, L.help)
     end

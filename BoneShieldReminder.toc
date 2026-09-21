@@ -2,8 +2,8 @@
 ## AllowLoadGameType: mainline
 ## Title: BoneShieldReminder
 ## Title-zhCN: 骨盾提醒
-## Notes: Blood Death Knight Bone Shield reminder - flashing text and voice warning when stacks drop below 5 or the buff is about to expire.
-## Notes-zhCN: 鲜血死亡骑士骨盾提醒：层数低于 5 层或即将结束时，屏幕闪烁大字并语音提醒补骨盾。
+## Notes: Blood Death Knight Bone Shield reminder - voice, on-screen text and a pulsing mask over the CDM icon when the buff is about to expire, fell off, or stacks dropped below 5.
+## Notes-zhCN: 鲜血死亡骑士骨盾提醒：骨盾快到期 / 掉了 / 层数不够时，语音 + 红字提醒，并在冷却管理器的骨盾图标上覆盖脉冲红蒙版。
 ## Author: ray929
 ## Version: @project-version@
 ## X-Curse-Project-ID: 1670838
