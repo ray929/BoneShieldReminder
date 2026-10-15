@@ -1,4 +1,4 @@
-## Interface: 120100
+## Interface: 120105
 ## AllowLoadGameType: mainline
 ## Title: BoneShieldReminder
 ## Title-zhCN: 骨盾提醒
