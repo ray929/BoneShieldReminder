@@ -1,6 +1,6 @@
 # BoneShieldReminder
 
-A lightweight Blood Death Knight reminder addon for retail (mainline) 12.1.5.
+A lightweight Blood Death Knight reminder addon for retail (mainline) 12.1.7.
 It watches your **Bone Shield** and tells you the moment you need to refresh it.
 
 ## Features
@@ -31,7 +31,7 @@ It watches your **Bone Shield** and tells you the moment you need to refresh it.
 
 # 骨盾提醒
 
-一个轻量的鲜血死亡骑士提醒插件（正式服 12.1.5）。
+一个轻量的鲜血死亡骑士提醒插件（正式服 12.1.7）。
 它全程盯着你的**骨盾**，在需要补盾的那一瞬间告诉你。
 
 ## 功能
