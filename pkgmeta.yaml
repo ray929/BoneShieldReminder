@@ -15,5 +15,6 @@ ignore:
   - .gitattributes
   - .workbuddy
   - .test
+  - AGENTS.md
   - README.md
   - docs
